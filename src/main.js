@@ -171,6 +171,15 @@ async function handleSubmit() {
   }
 }
 
+function handleCalibrationUpdated(config) {
+  stage3D.applyStudioDisplayConfig(config);
+  const currentState = intakeStore.getState();
+  if (currentState.activeStep === 2) {
+    stepPhotoCtrl.updateLiveMetrics(currentState);
+  }
+  renderSellerQuickLinks(sellerRoot, { onCalibrationUpdated: handleCalibrationUpdated });
+}
+
 function renderAllSteps(state) {
   renderReminder(state);
 
@@ -191,7 +200,7 @@ function renderAllSteps(state) {
     onStartAnother: () => intakeStore.startAnotherKeepsake(),
   });
 
-  renderSellerQuickLinks(sellerRoot);
+  renderSellerQuickLinks(sellerRoot, { onCalibrationUpdated: handleCalibrationUpdated });
   updateStageOverlay(state);
 }
 
@@ -323,9 +332,5 @@ loadAllSamplePhotos((slotIdx, asset) => {
   intakeStore.setSampleAsset(slotIdx, asset);
 });
 
-// Non-blocking optional live calibration read from `studio_display_config/active`
-hydrateStudioDisplayConfig(db, {
-  onUpdated: () => {
-    stage3D.refreshDisplayConfig(intakeStore.getState());
-  },
-});
+// Non-blocking live calibration sync from `studio_display_config/active`
+hydrateStudioDisplayConfig(db, handleCalibrationUpdated);

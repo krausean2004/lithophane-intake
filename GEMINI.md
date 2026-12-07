@@ -3,11 +3,11 @@
 Zero-login, mobile-first single-page 3D configurator & Spark-safe Firestore photo intake app.
 
 ## Architecture ("The Karpathy Way")
-- `src/config/` — `brandConfig.js`, `studioDisplayConfig.js` (4000K curve, dimensions & non-blocking `hydrateStudioDisplayConfig(db)` for `studio_display_config/active`), `productCatalog.js`, `firebaseConfig.js` (exports `firebaseConfig`, `db`, `isFirebaseConfigured()`)
+- `src/config/` — `brandConfig.js`, `studioDisplayConfig.js` (`schemaVersion: "1.0"` Beer-Lambert/hardware defaults, sync `localStorage` cache, `hydrateStudioDisplayConfig(db, onUpdate, { force })`), `productCatalog.js`, `firebaseConfig.js` (exports `firebaseConfig`, `db`, `isFirebaseConfigured()`)
 - `src/state/` — Single-source-of-truth store (`intakeStore.js`) with URL deep-links (`?style=lamp|lamp-2|frame`, `?name=...`, `?seller=1`, `?local=1`) and `isRevision` tracking across **Edit Order**
-- `src/engines/` — Pure wrap math & clarity guard (`cropPhysics.js`), sample loaders (`samplePhotos.js`), 4000K LUT compositor (`litTextureEngine.js`), Three.js 3D stage (`stage3D.js`), full-color 2D cropper (`cropper2D.js`), Spark-safe chunk prep (`photoUploadPrep.js`: `preparePhotoForStaging`, `splitIntoChunks`, `reassembleChunks`)
+- `src/engines/` — Pure wrap math & clarity guard (`cropPhysics.js`), sample loaders (`samplePhotos.js`), dynamic Beer-Lambert 4000K LUT compositor (`litTextureEngine.js`), Three.js 3D stage (`stage3D.js` with `applyStudioDisplayConfig`), full-color 2D cropper (`cropper2D.js`), Spark-safe chunk prep (`photoUploadPrep.js`: `preparePhotoForStaging`, `splitIntoChunks`, `reassembleChunks`)
 - `src/services/` — Thin Firestore Lite wrapper (`firebaseClient.js`) & `submissionService.js` (`firebaseStagingAdapter` auto-active when configured; `localPreviewAdapter` fallback)
-- `src/ui/` — `headerBar.js`, `stepStyle.js`, `stepPhoto.js`, `customLampDial.js`, `stepFinal.js`, `sellerQuickLinks.js` (with `Live Cloud Staging` / `Local Preview Mode` pill)
+- `src/ui/` — `headerBar.js`, `stepStyle.js`, `stepPhoto.js`, `customLampDial.js`, `stepFinal.js`, `sellerQuickLinks.js` (staging pill + live calibration status & 1-tap refresh)
 - `src/styles.css` & thin `src/main.js`
 
 ## Non-Negotiable UX & Preservation Rules
@@ -34,3 +34,10 @@ Zero-login, mobile-first single-page 3D configurator & Spark-safe Firestore phot
 - **`photoSpecs[]`**: `{ slotIndex, slotLabel, filename, naturalWidth, naturalHeight, preparedWidth, preparedHeight, crop: { x, y, w, h }, wrapDeg, angleDeg, clarityLevel, thumbnailDataUrl, chunkCount }` (`thumbnailDataUrl` cropped via `slot.crop`, `<= 360px` JPEG 0.75).
 - **Local receipts**: Compact summary (omitting raw base64 thumbnails) saved to `localStorage["krause_kreations_submissions_v1"]`.
 - **Security rules**: Strict write-only snippet lives in `firestore.intake.rules` (`andreaskrause1985@gmail.com` owner-only read/update/delete; public read on `studio_display_config/{docId}`) — merge safely with Lithophane Suite's rules; never overwrite standalone.
+
+## Live Optical & Hardware Calibration Sync (`studio_display_config/active`)
+- **Contract (`schemaVersion: "1.0"`)**: `{ schemaVersion, publishedAt, optics, cylinder, flatFrame }`. All numeric ranges, `#RRGGBB` hex colors, `rearWallMode` (`"solid" | "diffused"`), and 256-entry `optics.toneCurveLut` (`0..255` or `0..1`) are validated before merge, falling back cleanly per-field to local defaults.
+- **Zero-pop cache & hydrator**: `studioDisplayConfig.js` loads `localStorage["kk_studio_display_config_v1"]` synchronously at startup (`source: "cache"`), then silently calls `hydrateStudioDisplayConfig(db, onUpdate, { force })` (`source: "live" | "cache" | "default"`). Legacy `lighting`/`dimensions` views remain synced.
+- **Beer-Lambert LUT (`litTextureEngine.js`)**: `rebuildOpticalLut(config)` maps 8-bit luminance through `toneCurveLut` + `brightnessOffset` → `t = maxT - norm * (maxT - minT)` → `rawT = exp(-absorptionCoeff * t)` normalized against `[T_min, T_max]`, blending `backlightHex` and `filamentHex` into precomputed `LUT_R`/`LUT_G`/`LUT_B`. Honors `cylinder.rearWallMode` (`"solid"` dark opaque dead-space vs `"diffused"` via `rearWallThicknessMm`) and adapts the `"Photo 2 · Add Yours"` dashed placeholder contrast automatically.
+- **Live 3D sync (`stage3D.js`)**: `applyStudioDisplayConfig(config)` updates exposure, lights, emissive/material finishes, optical LUT, and active canvas texture without resetting camera orbit or photos; disposes & rebuilds cylinder/plaque geometries only when physical dimensions change.
+- **Seller bar (`?seller=1` only)**: Displays `Calibration: Live Synced · <date/time>` (or `Cached` / `Local Defaults`), thickness range + rear-wall readout, and a 1-tap **Refresh Calibration** button (`force: true`).

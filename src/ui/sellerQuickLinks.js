@@ -1,3 +1,9 @@
+import { db } from '../config/firebaseConfig.js';
+import {
+  getStudioDisplayConfig,
+  getStudioDisplaySyncMeta,
+  hydrateStudioDisplayConfig,
+} from '../config/studioDisplayConfig.js';
 import {
   getLastLocalSubmission,
   isLiveCloudStagingActive,
@@ -12,6 +18,9 @@ const MARKETPLACE_PRESETS = [
 const uiState = {
   isOpen: false,
   customerName: '',
+  isRefreshingCalibration: false,
+  refreshFeedback: '',
+  refreshFeedbackTimer: 0,
 };
 
 function escapeHtml(text) {
@@ -26,6 +35,60 @@ function isSellerMode() {
   if (typeof window === 'undefined' || !window.location) return false;
   const params = new URLSearchParams(window.location.search || '');
   return params.get('seller') === '1';
+}
+
+function formatMm(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+  return Number(num.toFixed(2)).toString();
+}
+
+function formatCalibrationTimestamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '';
+  try {
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return d.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+/**
+ * Format the compact seller-bar calibration sync badge string.
+ * @param {{ source?: string, publishedAt?: string | null, syncedAt?: string | null, cachedAt?: string | null }} meta
+ */
+export function formatCalibrationStatusLabel(meta = getStudioDisplaySyncMeta()) {
+  const source = meta?.source || 'default';
+  if (source === 'live') {
+    const ts = formatCalibrationTimestamp(meta?.publishedAt || meta?.syncedAt);
+    return ts ? `Calibration: Live Synced · ${ts}` : 'Calibration: Live Synced';
+  }
+  if (source === 'cache') {
+    const ts = formatCalibrationTimestamp(meta?.publishedAt || meta?.cachedAt);
+    return ts ? `Calibration: Cached · ${ts}` : 'Calibration: Cached';
+  }
+  return 'Calibration: Local Defaults';
+}
+
+/**
+ * Format the compact thickness range & rear-wall mode readout for the seller bar.
+ * @param {object} [config]
+ */
+export function formatCalibrationReadout(config = getStudioDisplayConfig()) {
+  const minT = formatMm(config?.optics?.minThicknessMm ?? 0.8);
+  const maxT = formatMm(config?.optics?.maxThicknessMm ?? 3.2);
+  const mode = config?.cylinder?.rearWallMode === 'solid' ? 'solid' : 'diffused';
+  const rearText =
+    mode === 'solid'
+      ? 'Solid rear wall'
+      : `Diffused rear wall (${formatMm(config?.cylinder?.rearWallThicknessMm ?? 1.2)} mm)`;
+  return `${minT}–${maxT} mm · ${rearText}`;
 }
 
 /**
@@ -78,11 +141,13 @@ async function copyText(text) {
  * Discreet collapsible seller quick-link bar — visible ONLY when `?seller=1` is in the URL.
  * Shows live staging status pill (`Live Cloud Staging` vs `Local Preview Mode`), 1-tap copy
  * Marketplace links (`?style=lamp`, `?style=lamp-2`, `?style=frame`) with optional buyer
- * First Name (`&name=...`), and the last submitted handoff JSON summary.
+ * First Name (`&name=...`), live calibration sync status + refresh button, and the last
+ * submitted handoff JSON summary.
  *
  * @param {HTMLElement | null} container
+ * @param {{ onCalibrationUpdated?: (config: object) => void }} [options]
  */
-export function renderSellerQuickLinks(container) {
+export function renderSellerQuickLinks(container, options = {}) {
   if (!container) return;
   if (!isSellerMode()) {
     container.innerHTML = '';
@@ -90,10 +155,20 @@ export function renderSellerQuickLinks(container) {
     return;
   }
 
+  const { onCalibrationUpdated } = options;
   container.hidden = false;
   const isLiveCloud = isLiveCloudStagingActive();
   const statusLabel = isLiveCloud ? 'Live Cloud Staging' : 'Local Preview Mode';
   const statusClass = isLiveCloud ? 'is-live' : 'is-local';
+
+  const activeCalibration = getStudioDisplayConfig();
+  const calMeta = getStudioDisplaySyncMeta();
+  const calBadgeText = formatCalibrationStatusLabel(calMeta);
+  const calBadgeClass = calMeta.source === 'live' ? 'is-live' : 'is-local';
+  const calReadout = formatCalibrationReadout(activeCalibration);
+  const refreshBtnLabel = uiState.isRefreshingCalibration
+    ? 'Refreshing…'
+    : uiState.refreshFeedback || 'Refresh Calibration';
 
   const lastSubmission = getLastLocalSubmission();
   const payloadJson = lastSubmission ? JSON.stringify(lastSubmission, null, 2) : '';
@@ -124,6 +199,24 @@ export function renderSellerQuickLinks(container) {
         </span>
       </summary>
       <div class="seller-body">
+        <div class="seller-calibration-row" data-seller-calibration>
+          <div class="seller-calibration-info">
+            <span class="seller-status-pill ${calBadgeClass}" data-calibration-status>
+              <span class="seller-status-dot" aria-hidden="true"></span>
+              ${escapeHtml(calBadgeText)}
+            </span>
+            <span class="seller-calibration-meta" data-calibration-meta>${escapeHtml(calReadout)}</span>
+          </div>
+          <button
+            type="button"
+            class="btn-tool seller-cal-refresh-btn"
+            data-refresh-calibration
+            ${uiState.isRefreshingCalibration ? 'disabled' : ''}
+          >
+            ${escapeHtml(refreshBtnLabel)}
+          </button>
+        </div>
+
         <div class="seller-name-field">
           <label class="control-label" for="seller-customer-name">
             Buyer First Name <span class="optional-tag">(optional — adds &amp;name=...)</span>
@@ -163,6 +256,50 @@ export function renderSellerQuickLinks(container) {
   const detailsEl = container.querySelector('.seller-bar');
   detailsEl?.addEventListener('toggle', () => {
     uiState.isOpen = Boolean(detailsEl.open);
+  });
+
+  const refreshBtn = container.querySelector('[data-refresh-calibration]');
+  refreshBtn?.addEventListener('click', async () => {
+    if (uiState.isRefreshingCalibration) return;
+    if (uiState.refreshFeedbackTimer) {
+      clearTimeout(uiState.refreshFeedbackTimer);
+      uiState.refreshFeedbackTimer = 0;
+    }
+    uiState.isRefreshingCalibration = true;
+    uiState.refreshFeedback = '';
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = 'Refreshing…';
+
+    try {
+      const res = await hydrateStudioDisplayConfig(
+        db,
+        (updatedCfg) => {
+          if (typeof onCalibrationUpdated === 'function') {
+            onCalibrationUpdated(updatedCfg);
+          }
+        },
+        { force: true }
+      );
+      uiState.isRefreshingCalibration = false;
+      uiState.refreshFeedback = res.updated
+        ? '✓ Synced'
+        : getStudioDisplaySyncMeta().source === 'default'
+          ? 'Local defaults'
+          : 'Unchanged';
+    } catch {
+      uiState.isRefreshingCalibration = false;
+      uiState.refreshFeedback = 'Check failed';
+    }
+
+    renderSellerQuickLinks(container, options);
+    uiState.refreshFeedbackTimer = setTimeout(() => {
+      uiState.refreshFeedback = '';
+      uiState.refreshFeedbackTimer = 0;
+      const liveBtn = container.querySelector('[data-refresh-calibration]');
+      if (liveBtn && !uiState.isRefreshingCalibration) {
+        liveBtn.textContent = 'Refresh Calibration';
+      }
+    }, 1800);
   });
 
   const nameInput = container.querySelector('#seller-customer-name');

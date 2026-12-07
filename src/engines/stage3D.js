@@ -1,7 +1,11 @@
 import * as THREE from 'three';
-import { getStudioDisplayConfig } from '../config/studioDisplayConfig.js';
+import {
+  getStudioDisplayConfig,
+  hexToInt,
+  resolveStudioDisplayConfig,
+} from '../config/studioDisplayConfig.js';
 import { clamp, normalizeAngleDeg } from './cropPhysics.js';
-import { createLitTextureEngine } from './litTextureEngine.js';
+import { createLitTextureEngine, rebuildOpticalLut } from './litTextureEngine.js';
 
 const DEG2RAD = Math.PI / 180;
 const MM_TO_UNIT = 0.01; // 100 mm = 1.0 world unit
@@ -26,15 +30,81 @@ function createRadialGlowTexture(innerRgba, midRgba, outerRgba, size = 256) {
   return tex;
 }
 
-function disposeObjectGroup(group) {
+/** Dispose ONLY mesh geometries inside `group` (shared materials remain alive across rebuilds). */
+function disposeGroupGeometries(group) {
+  const seen = new Set();
   group.traverse((child) => {
-    if (child.geometry) child.geometry.dispose();
-    if (child.material) {
-      const mats = Array.isArray(child.material) ? child.material : [child.material];
-      mats.forEach((m) => m.dispose());
+    if (child.geometry && !seen.has(child.geometry)) {
+      seen.add(child.geometry);
+      child.geometry.dispose();
     }
   });
   group.clear();
+}
+
+function disposeObjectGroup(group) {
+  const seenGeo = new Set();
+  const seenMat = new Set();
+  group.traverse((child) => {
+    if (child.geometry && !seenGeo.has(child.geometry)) {
+      seenGeo.add(child.geometry);
+      child.geometry.dispose();
+    }
+    if (child.material) {
+      const mats = Array.isArray(child.material) ? child.material : [child.material];
+      mats.forEach((m) => {
+        if (m && !seenMat.has(m)) {
+          seenMat.add(m);
+          m.dispose();
+        }
+      });
+    }
+  });
+  group.clear();
+}
+
+function normalizeStageConfig(config) {
+  if (!config) return getStudioDisplayConfig();
+  if (config.optics && config.cylinder && config.flatFrame && config.lighting && config.dimensions) {
+    return config;
+  }
+  return resolveStudioDisplayConfig(config);
+}
+
+function getCylinderDimKey(cfg) {
+  const c = cfg.cylinder;
+  return [
+    c.diameterMm,
+    c.heightMm,
+    c.wallThicknessMm,
+    c.topRimHeightMm,
+    c.bottomSkirtMm,
+    c.baseDiameterMm,
+    c.baseHeightMm,
+    c.baseBevelMm,
+  ].join('|');
+}
+
+function getPlaqueDimKey(cfg, orientation) {
+  const p = cfg.dimensions.plaque;
+  const face = orientation === 'landscape' ? p.landscape : p.portrait;
+  const r = p.steppedFrameRatios;
+  const f = p.foot;
+  return [
+    orientation,
+    face.widthMm,
+    face.heightMm,
+    p.depthMm,
+    r.outerBorder,
+    r.innerStep,
+    r.outerDepth,
+    r.midStepDepth,
+    r.faceRecessOffset,
+    f.widthMm,
+    f.heightMm,
+    f.depthMm,
+    f.insetRatio,
+  ].join('|');
 }
 
 /**
@@ -54,6 +124,7 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
   let lastX = 0;
   let draggedPx = 0;
   let lastState = null;
+  let activeStageConfig = getStudioDisplayConfig();
 
   function resize() {
     const rect = hostEl.getBoundingClientRect();
@@ -77,8 +148,11 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
     ctx.fillRect(0, 0, W, H);
 
     if (lastState.productId === 'frame-1') {
+      const f = activeStageConfig.flatFrame;
+      const pDim = activeStageConfig.dimensions.plaque;
       const isLand = lastState.orientation === 'landscape';
-      const aspect = isLand ? 4 / 3 : 3 / 4;
+      const face = isLand ? pDim.landscape : pDim.portrait;
+      const aspect = face.widthMm / Math.max(1, face.heightMm);
       const maxH = H * 0.62;
       const maxW = W * 0.64;
       let fw = maxH * aspect;
@@ -87,12 +161,12 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
         fw = maxW;
         fh = fw / aspect;
       }
-      const pad = Math.min(fw, fh) * 0.085;
+      const pad = Math.min(fw, fh) * f.outerBorderRatio;
       const fx = (W - fw) / 2;
       const fy = (H - fh) / 2 - H * 0.02;
 
       // Stepped ivory frame
-      ctx.fillStyle = '#efe2cc';
+      ctx.fillStyle = f.frameColorHex;
       ctx.beginPath();
       ctx.roundRect(fx - pad, fy - pad, fw + pad * 2, fh + pad * 2, 10);
       ctx.fill();
@@ -100,24 +174,28 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
       ctx.lineWidth = 3;
       ctx.stroke();
 
-      // Matte charcoal feet
+      // Matte tabletop feet
       const footW = fw * 0.14;
       const footH = pad * 0.7;
-      ctx.fillStyle = '#25211e';
+      ctx.fillStyle = f.footColorHex;
       ctx.fillRect(fx + fw * 0.16, fy + fh + pad * 0.85, footW, footH);
       ctx.fillRect(fx + fw * 0.7, fy + fh + pad * 0.85, footW, footH);
 
       ctx.drawImage(texEngine.plaqueCanvas, fx, fy, fw, fh);
     } else {
+      const c = activeStageConfig.cylinder;
       const ch = H * 0.6;
-      const cw = ch * (90 / 140);
+      const cw = ch * (c.diameterMm / Math.max(1, c.heightMm));
       const cx = (W - cw) / 2;
       const cy = (H - ch) / 2 - H * 0.02;
+      const baseScale = clamp(c.baseDiameterMm / Math.max(1, c.diameterMm), 0.9, 1.35);
+      const baseW = cw * baseScale;
+      const baseH = ch * clamp(c.baseHeightMm / Math.max(1, c.heightMm), 0.06, 0.28);
 
       // Matte base
-      ctx.fillStyle = '#211e1b';
+      ctx.fillStyle = c.baseColorHex;
       ctx.beginPath();
-      ctx.roundRect(cx - cw * 0.06, cy + ch - 4, cw * 1.12, ch * 0.14, 12);
+      ctx.roundRect(cx + (cw - baseW) / 2, cy + ch - 4, baseW, baseH, 12);
       ctx.fill();
 
       // Slice visible 180° front arc centered at viewAngleDeg
@@ -144,11 +222,13 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
       ctx.restore();
 
       // Top glowing rim
-      ctx.strokeStyle = 'rgba(255, 248, 232, 0.9)';
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.ellipse(cx + cw / 2, cy + 4, cw / 2, 10, 0, 0, Math.PI * 2);
-      ctx.stroke();
+      if (c.topRimHeightMm > 0) {
+        ctx.strokeStyle = c.topRimColorHex;
+        ctx.lineWidth = clamp(c.topRimHeightMm * 1.1, 2, 7);
+        ctx.beginPath();
+        ctx.ellipse(cx + cw / 2, cy + 4, cw / 2, 10, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
     }
   }
 
@@ -177,14 +257,29 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
   ro.observe(hostEl);
   resize();
 
+  function applyStudioDisplayConfig(nextConfig, stateOverride) {
+    activeStageConfig = normalizeStageConfig(nextConfig);
+    rebuildOpticalLut(activeStageConfig);
+    const targetState = stateOverride || lastState;
+    if (targetState) {
+      lastState = targetState;
+      if (targetState.productId === 'frame-1') {
+        texEngine.updatePlaqueTexture(targetState, activeStageConfig);
+      } else {
+        texEngine.updateCylinderTexture(targetState, activeStageConfig);
+      }
+      draw();
+    }
+  }
+
   return {
     isWebGL: false,
     updateFromState(state) {
       lastState = state;
       if (state.productId === 'frame-1') {
-        texEngine.updatePlaqueTexture(state);
+        texEngine.updatePlaqueTexture(state, activeStageConfig);
       } else {
-        texEngine.updateCylinderTexture(state);
+        texEngine.updateCylinderTexture(state, activeStageConfig);
       }
       draw();
     },
@@ -196,8 +291,9 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
       viewAngleDeg = 0;
       draw();
     },
+    applyStudioDisplayConfig,
     refreshDisplayConfig(state) {
-      if (state) this.updateFromState(state);
+      applyStudioDisplayConfig(getStudioDisplayConfig(), state);
     },
     dispose() {
       ro.disconnect();
@@ -207,11 +303,13 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
 
 /**
  * Interactive locked-4000K Three.js 3D keepsake stage.
- * - Cylinder lamp: 90×140 mm, `rotation.y = Math.PI` (Front 0°, rear USB cord 180°),
- *   continuous 360° glowing top rim, matte dark puck base, internal 4000K light & tabletop spill.
- * - Framed Light Plaque: 108×144 mm portrait / 144×108 mm landscape, integrated stepped ivory
- *   frame, matte charcoal feet, live mesh rebuild on orientation flip.
+ * - Cylinder lamp: default 90×140 mm, `rotation.y = Math.PI` (Front 0°, rear USB cord 180°),
+ *   continuous 360° glowing top rim, bottom skirt band, matte puck base, internal 4000K light & tabletop spill.
+ * - Framed Light Plaque: default 108×144 mm portrait / 144×108 mm landscape, integrated stepped ivory
+ *   frame, matte tabletop feet, live mesh rebuild on orientation flip or dimension calibration change.
  * - Smooth damped drag-to-orbit + gentle wheel zoom & 2-finger pinch zoom on the 3D canvas ONLY.
+ * - Live `applyStudioDisplayConfig(config)` updates exposure, lighting, materials, optical LUT,
+ *   and (only when dimensions change) mesh geometries without disturbing user camera orbit or photos.
  * - Automatic 2D fallback canvas if WebGL is unavailable.
  *
  * @param {HTMLElement} hostEl
@@ -219,7 +317,7 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
  */
 export function createStage3D(hostEl, options = {}) {
   const { onFirstOrbit } = options;
-  const config = getStudioDisplayConfig();
+  let activeStageConfig = getStudioDisplayConfig();
   const texEngine = createLitTextureEngine();
 
   let renderer;
@@ -235,40 +333,40 @@ export function createStage3D(hostEl, options = {}) {
 
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.02;
+  renderer.toneMappingExposure = activeStageConfig.optics.toneMappingExposure;
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.domElement.className = 'stage-canvas';
   hostEl.innerHTML = '';
   hostEl.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(config.camera.fovDeg, 1, 0.1, 40);
+  const camera = new THREE.PerspectiveCamera(activeStageConfig.camera.fovDeg, 1, 0.1, 40);
 
   // Subtle balanced evening gallery lighting complementing the always-lit 4000K keepsake
   const ambientLight = new THREE.AmbientLight(
-    config.lighting.ambientLightColor,
-    config.lighting.ambientLightIntensity
+    activeStageConfig.lighting.ambientLightColor,
+    activeStageConfig.optics.ambientLightIntensity
   );
   scene.add(ambientLight);
 
   const keyLight = new THREE.DirectionalLight(
-    config.lighting.keyLightColor,
-    config.lighting.keyLightIntensity
+    activeStageConfig.lighting.keyLightColor,
+    activeStageConfig.optics.keyLightIntensity
   );
   keyLight.position.set(2.4, 3.6, 3.2);
   scene.add(keyLight);
 
   const rimLight = new THREE.DirectionalLight(
-    config.lighting.rimLightColor,
-    config.lighting.rimLightIntensity
+    activeStageConfig.lighting.rimLightColor,
+    activeStageConfig.optics.rimLightIntensity
   );
   rimLight.position.set(-2.6, 2.2, -2.8);
   scene.add(rimLight);
 
   // Internal 4000K bulb point light casting soft warmth onto base rim & tabletop
   const internalLight = new THREE.PointLight(
-    config.lighting.internalLightColor,
-    config.lighting.internalLightIntensity,
+    activeStageConfig.lighting.internalLightColor,
+    activeStageConfig.optics.internalLightIntensity,
     5.5,
     1.7
   );
@@ -287,15 +385,6 @@ export function createStage3D(hostEl, options = {}) {
   plaqueTexture.wrapS = THREE.ClampToEdgeWrapping;
   plaqueTexture.wrapT = THREE.ClampToEdgeWrapping;
   plaqueTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 1);
-
-  function rebuildPlaqueTexture() {
-    plaqueTexture.dispose();
-    plaqueTexture = new THREE.CanvasTexture(texEngine.plaqueCanvas);
-    plaqueTexture.colorSpace = THREE.SRGBColorSpace;
-    plaqueTexture.wrapS = THREE.ClampToEdgeWrapping;
-    plaqueTexture.wrapT = THREE.ClampToEdgeWrapping;
-    plaqueTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 1);
-  }
 
   // Subtle tabletop plane & warm 4000K light spill disc
   const tableGroup = new THREE.Group();
@@ -354,147 +443,267 @@ export function createStage3D(hostEl, options = {}) {
   scene.add(tableGroup);
 
   // ---------------------------------------------------------------------------
-  // Cylinder Lamp Group (90×140 mm proportions, Front = 0°, Rear USB cord = 180°)
+  // Shared Cylinder Lamp Materials (kept alive across geometry-only rebuilds)
   // ---------------------------------------------------------------------------
-  const cylGroup = new THREE.Group();
-  const cDim = config.dimensions.cylinder;
-  const cylR = cDim.radiusMm * MM_TO_UNIT; // 0.45
-  const cylH = cDim.heightMm * MM_TO_UNIT; // 1.40
-  const wallT = cDim.wallThicknessMm * MM_TO_UNIT; // 0.034
-  const baseR = (cDim.baseDiameterMm / 2) * MM_TO_UNIT; // 0.495
-  const baseH = cDim.baseHeightMm * MM_TO_UNIT; // 0.18
-  const cylFloorY = -(cylH + baseH) / 2;
-  const shellCenterY = cylFloorY + baseH + cylH / 2 - 0.01;
-
-  // Outer backlit cylinder shell (`rotation.y = Math.PI` puts u=0.5 at world +Z Front 0°, u=0/1 at -Z Rear 180°)
   const outerShellMat = new THREE.MeshStandardMaterial({
     map: cylTexture,
     emissiveMap: cylTexture,
-    emissive: new THREE.Color(0xffffff),
-    emissiveIntensity: config.lighting.emissiveIntensity,
+    emissive: new THREE.Color(hexToInt(activeStageConfig.optics.emissiveHex, 0xffffff)),
+    emissiveIntensity: activeStageConfig.optics.emissiveIntensity,
     roughness: 0.56,
     metalness: 0.0,
   });
-  const outerShell = new THREE.Mesh(
-    new THREE.CylinderGeometry(cylR, cylR, cylH, 112, 1, true),
-    outerShellMat
-  );
-  outerShell.rotation.y = Math.PI;
-  outerShell.position.y = shellCenterY;
-  cylGroup.add(outerShell);
 
-  // Inner luminous translucent wall visible when orbiting high to look into the open top
-  const innerShell = new THREE.Mesh(
-    new THREE.CylinderGeometry(cylR - wallT, cylR - wallT, cylH - 0.01, 72, 1, true),
-    new THREE.MeshStandardMaterial({
-      color: 0xfff0d6,
-      emissive: new THREE.Color(0xffe9c4),
-      emissiveIntensity: 0.85,
-      roughness: 0.65,
-      side: THREE.BackSide,
-    })
-  );
-  innerShell.position.y = shellCenterY;
-  cylGroup.add(innerShell);
+  const innerShellMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.optics.filamentHex, 0xfff0d6),
+    emissive: new THREE.Color(hexToInt(activeStageConfig.optics.backlightHex, 0xffe9c4)),
+    emissiveIntensity: 0.85,
+    roughness: 0.65,
+    side: THREE.BackSide,
+  });
 
-  // Soft warm glowing inner diffuser disc at the bottom of the hollow cylinder
-  const innerDiffuser = new THREE.Mesh(
-    new THREE.CircleGeometry(cylR - wallT + 0.004, 56),
-    new THREE.MeshBasicMaterial({ color: 0xfff4df })
-  );
-  innerDiffuser.rotation.x = -Math.PI / 2;
-  innerDiffuser.position.y = cylFloorY + baseH + 0.02;
-  cylGroup.add(innerDiffuser);
+  const innerDiffuserMat = new THREE.MeshBasicMaterial({
+    color: hexToInt(activeStageConfig.optics.backlightHex, 0xfff4df),
+  });
 
-  // Continuous 360° glowing top rim (flat ring + smooth rounded bead)
-  const topRimY = shellCenterY + cylH / 2;
   const topRimMat = new THREE.MeshStandardMaterial({
-    color: config.lighting.topRimColor,
-    emissive: new THREE.Color(config.lighting.topRimEmissive),
-    emissiveIntensity: config.lighting.topRimEmissiveIntensity,
+    color: hexToInt(activeStageConfig.cylinder.topRimColorHex, 0xfff5e4),
+    emissive: new THREE.Color(hexToInt(activeStageConfig.cylinder.topRimEmissiveHex, 0xffefd6)),
+    emissiveIntensity: activeStageConfig.cylinder.topRimEmissiveIntensity,
     roughness: 0.36,
     metalness: 0.0,
   });
-  const topRimRing = new THREE.Mesh(
-    new THREE.TorusGeometry(cylR - wallT * 0.5, wallT * 0.56, 18, 112),
-    topRimMat
-  );
-  topRimRing.rotation.x = Math.PI / 2;
-  topRimRing.position.y = topRimY;
-  cylGroup.add(topRimRing);
 
-  // Matte dark chamfered puck base (LatheGeometry)
-  const baseProfile = [
-    new THREE.Vector2(0.001, 0),
-    new THREE.Vector2(baseR - 0.02, 0),
-    new THREE.Vector2(baseR, 0.018),
-    new THREE.Vector2(baseR, baseH - 0.028),
-    new THREE.Vector2(baseR - 0.022, baseH),
-    new THREE.Vector2(cylR + 0.01, baseH),
-    new THREE.Vector2(cylR + 0.004, baseH - 0.018),
-    new THREE.Vector2(0.001, baseH - 0.018),
-  ];
-  const baseMesh = new THREE.Mesh(
-    new THREE.LatheGeometry(baseProfile, 96),
-    new THREE.MeshStandardMaterial({
-      color: config.lighting.baseColor,
-      roughness: config.lighting.baseRoughness,
-      metalness: 0.08,
-    })
-  );
-  baseMesh.position.y = cylFloorY;
-  cylGroup.add(baseMesh);
+  const bottomSkirtMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.cylinder.topRimColorHex, 0xf2e4cd),
+    emissive: new THREE.Color(hexToInt(activeStageConfig.cylinder.topRimEmissiveHex, 0xffefd6)),
+    emissiveIntensity: activeStageConfig.cylinder.topRimEmissiveIntensity * 0.72,
+    roughness: 0.44,
+    metalness: 0.0,
+  });
 
-  // Subtle warm light catch ring right around the shell-to-base seat
-  const seatGlowRing = new THREE.Mesh(
-    new THREE.RingGeometry(cylR - 0.002, cylR + 0.024, 96),
-    new THREE.MeshBasicMaterial({
-      color: 0xffebd0,
-      transparent: true,
-      opacity: 0.36,
-    })
-  );
-  seatGlowRing.rotation.x = -Math.PI / 2;
-  seatGlowRing.position.y = cylFloorY + baseH + 0.002;
-  cylGroup.add(seatGlowRing);
+  const baseMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.cylinder.baseColorHex, 0x221f1c),
+    roughness: activeStageConfig.cylinder.baseRoughness,
+    metalness: 0.08,
+  });
 
-  // Rear USB power cord strictly at 180° (world -Z)
+  const seatGlowMat = new THREE.MeshBasicMaterial({
+    color: hexToInt(activeStageConfig.optics.backlightHex, 0xffebd0),
+    transparent: true,
+    opacity: 0.36,
+  });
+
   const cordMat = new THREE.MeshStandardMaterial({
-    color: config.lighting.cordColor,
+    color: hexToInt(activeStageConfig.cylinder.cordColorHex, 0x171513),
     roughness: 0.72,
     metalness: 0.12,
   });
-  const grommet = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.032, 0.065, 16), cordMat);
-  grommet.rotation.x = Math.PI / 2;
-  grommet.position.set(0, cylFloorY + baseH * 0.42, -(baseR + 0.022));
-  cylGroup.add(grommet);
-
-  const cordCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(0, cylFloorY + baseH * 0.42, -(baseR + 0.045)),
-    new THREE.Vector3(0, cylFloorY + 0.038, -(baseR + 0.16)),
-    new THREE.Vector3(0.04, cylFloorY + 0.014, -(baseR + 0.44)),
-    new THREE.Vector3(0.22, cylFloorY + 0.013, -(baseR + 0.85)),
-    new THREE.Vector3(0.56, cylFloorY + 0.013, -(baseR + 1.25)),
-  ]);
-  const cordMesh = new THREE.Mesh(new THREE.TubeGeometry(cordCurve, 32, 0.013, 10, false), cordMat);
-  cylGroup.add(cordMesh);
-
-  scene.add(cylGroup);
 
   // ---------------------------------------------------------------------------
-  // Framed Light Plaque Group (live mesh rebuild on portrait <-> landscape flip)
+  // Cylinder Lamp Group (Front = 0°, Rear USB cord = 180°)
+  // ---------------------------------------------------------------------------
+  const cylGroup = new THREE.Group();
+  scene.add(cylGroup);
+  let builtCylDimKey = null;
+  let cylFloorY = -0.79;
+  let cylBaseScale = 1;
+
+  function buildCylinderMesh(liveCfg) {
+    disposeGroupGeometries(cylGroup);
+    builtCylDimKey = getCylinderDimKey(liveCfg);
+
+    const c = liveCfg.cylinder;
+    const cylR = (c.diameterMm / 2) * MM_TO_UNIT;
+    const cylH = c.heightMm * MM_TO_UNIT;
+    const wallT = clamp(c.wallThicknessMm * MM_TO_UNIT, 0.01, cylR * 0.35);
+    const baseR = (c.baseDiameterMm / 2) * MM_TO_UNIT;
+    const baseH = c.baseHeightMm * MM_TO_UNIT;
+    const bevel = clamp(c.baseBevelMm * MM_TO_UNIT, 0.004, Math.min(baseH * 0.4, baseR * 0.22));
+    const seatInset = Math.min(0.018, baseH * 0.28);
+
+    cylFloorY = -(cylH + baseH) / 2;
+    const shellCenterY = cylFloorY + baseH + cylH / 2 - Math.min(0.01, baseH * 0.1);
+    cylBaseScale = clamp(c.baseDiameterMm / 99, 0.65, 1.8);
+
+    // Outer backlit cylinder shell (`rotation.y = Math.PI` puts u=0.5 at world +Z Front 0°, u=0/1 at -Z Rear 180°)
+    const outerShell = new THREE.Mesh(
+      new THREE.CylinderGeometry(cylR, cylR, cylH, 112, 1, true),
+      outerShellMat
+    );
+    outerShell.rotation.y = Math.PI;
+    outerShell.position.y = shellCenterY;
+    cylGroup.add(outerShell);
+
+    // Inner luminous translucent wall visible when orbiting high to look into the open top
+    const innerR = Math.max(0.05, cylR - wallT);
+    const innerShell = new THREE.Mesh(
+      new THREE.CylinderGeometry(innerR, innerR, Math.max(0.05, cylH - 0.01), 72, 1, true),
+      innerShellMat
+    );
+    innerShell.position.y = shellCenterY;
+    cylGroup.add(innerShell);
+
+    // Soft warm glowing inner diffuser disc at the bottom of the hollow cylinder
+    const innerDiffuser = new THREE.Mesh(
+      new THREE.CircleGeometry(innerR + 0.004, 56),
+      innerDiffuserMat
+    );
+    innerDiffuser.rotation.x = -Math.PI / 2;
+    innerDiffuser.position.y = cylFloorY + baseH + 0.02;
+    cylGroup.add(innerDiffuser);
+
+    // Continuous 360° glowing top rim bead reflecting `topRimHeightMm`
+    if (c.topRimHeightMm > 0) {
+      const topRimY = shellCenterY + cylH / 2;
+      const tubeR = Math.max(0.006, wallT * 0.56);
+      const topRimRing = new THREE.Mesh(
+        new THREE.TorusGeometry(cylR - wallT * 0.5, tubeR, 18, 112),
+        topRimMat
+      );
+      topRimRing.rotation.x = Math.PI / 2;
+      topRimRing.scale.z = clamp((c.topRimHeightMm * MM_TO_UNIT) / (tubeR * 2), 0.35, 3.5);
+      topRimRing.position.y = topRimY;
+      cylGroup.add(topRimRing);
+    }
+
+    // Subtle bottom skirt collar band right where the cylinder meets the puck base
+    if (c.bottomSkirtMm > 0) {
+      const skirtH = clamp(c.bottomSkirtMm * MM_TO_UNIT, 0.006, cylH * 0.16);
+      const skirtMesh = new THREE.Mesh(
+        new THREE.CylinderGeometry(cylR + 0.0025, cylR + 0.0035, skirtH, 96, 1, true),
+        bottomSkirtMat
+      );
+      skirtMesh.position.y = cylFloorY + baseH + skirtH / 2 - 0.002;
+      cylGroup.add(skirtMesh);
+    }
+
+    // Matte chamfered puck base (LatheGeometry with strictly non-overlapping radii)
+    const outerTopR = Math.max(0.04, baseR - bevel);
+    const seatOuterR = clamp(cylR + 0.01, 0.02, Math.max(0.02, outerTopR - 0.002));
+    const seatInnerR = Math.max(0.015, seatOuterR - 0.006);
+    const baseProfile = [
+      new THREE.Vector2(0.001, 0),
+      new THREE.Vector2(Math.max(0.03, baseR - bevel * 0.9), 0),
+      new THREE.Vector2(baseR, bevel * 0.85),
+      new THREE.Vector2(baseR, Math.max(bevel * 0.9, baseH - bevel * 1.25)),
+      new THREE.Vector2(outerTopR, baseH),
+      new THREE.Vector2(seatOuterR, baseH),
+      new THREE.Vector2(seatInnerR, Math.max(0.004, baseH - seatInset)),
+      new THREE.Vector2(0.001, Math.max(0.004, baseH - seatInset)),
+    ];
+    const baseMesh = new THREE.Mesh(new THREE.LatheGeometry(baseProfile, 96), baseMat);
+    baseMesh.position.y = cylFloorY;
+    cylGroup.add(baseMesh);
+
+    // Subtle warm light catch ring right around the shell-to-base seat
+    const glowOuterR = Math.max(cylR + 0.006, Math.min(outerTopR, cylR + 0.024));
+    const seatGlowRing = new THREE.Mesh(
+      new THREE.RingGeometry(Math.max(0.01, cylR - 0.002), glowOuterR, 96),
+      seatGlowMat
+    );
+    seatGlowRing.rotation.x = -Math.PI / 2;
+    seatGlowRing.position.y = cylFloorY + baseH + 0.002;
+    cylGroup.add(seatGlowRing);
+
+    // Rear USB power cord strictly at 180° (world -Z)
+    const cordY = cylFloorY + baseH * 0.42;
+    const grommet = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.032, 0.065, 16), cordMat);
+    grommet.rotation.x = Math.PI / 2;
+    grommet.position.set(0, cordY, -(baseR + 0.022));
+    cylGroup.add(grommet);
+
+    const cordCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, cordY, -(baseR + 0.045)),
+      new THREE.Vector3(0, cylFloorY + Math.min(0.038, baseH * 0.35), -(baseR + 0.16)),
+      new THREE.Vector3(0.04, cylFloorY + 0.014, -(baseR + 0.44)),
+      new THREE.Vector3(0.22, cylFloorY + 0.013, -(baseR + 0.85)),
+      new THREE.Vector3(0.56, cylFloorY + 0.013, -(baseR + 1.25)),
+    ]);
+    const cordMesh = new THREE.Mesh(new THREE.TubeGeometry(cordCurve, 32, 0.013, 10, false), cordMat);
+    cylGroup.add(cordMesh);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shared Framed Light Plaque Materials (kept alive across geometry-only rebuilds)
+  // ---------------------------------------------------------------------------
+  const ivoryOuterMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.flatFrame.frameColorHex, 0xf4ead9),
+    emissive: new THREE.Color(hexToInt(activeStageConfig.flatFrame.frameEmissiveHex, 0xffeed3)),
+    emissiveIntensity: activeStageConfig.flatFrame.frameEmissiveIntensity,
+    roughness: activeStageConfig.flatFrame.frameRoughness,
+    metalness: 0.0,
+  });
+
+  const ivoryStepMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.flatFrame.frameStepColorHex, 0xf7efe0),
+    emissive: new THREE.Color(hexToInt(activeStageConfig.flatFrame.frameEmissiveHex, 0xfff0d8)),
+    emissiveIntensity: clamp(activeStageConfig.flatFrame.frameEmissiveIntensity + 0.14, 0, 2.2),
+    roughness: clamp(activeStageConfig.flatFrame.frameRoughness - 0.04, 0.05, 1),
+    metalness: 0.0,
+  });
+
+  const backHousingMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.flatFrame.frameBackColorHex, 0xe9dec9),
+    emissive: new THREE.Color(hexToInt(activeStageConfig.flatFrame.frameEmissiveHex, 0xffeacc)),
+    emissiveIntensity: clamp(activeStageConfig.flatFrame.frameEmissiveIntensity * 0.86, 0, 1.8),
+    roughness: clamp(activeStageConfig.flatFrame.frameRoughness + 0.08, 0.05, 1),
+    metalness: 0.0,
+  });
+
+  const rearGlowMat = new THREE.MeshBasicMaterial({
+    color: hexToInt(activeStageConfig.flatFrame.frameStepColorHex, 0xf7e7cc),
+  });
+
+  const plaqueFaceMat = new THREE.MeshStandardMaterial({
+    map: plaqueTexture,
+    emissiveMap: plaqueTexture,
+    emissive: new THREE.Color(hexToInt(activeStageConfig.optics.emissiveHex, 0xffffff)),
+    emissiveIntensity: activeStageConfig.optics.emissiveIntensity,
+    roughness: 0.5,
+    metalness: 0.0,
+  });
+
+  const footMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.flatFrame.footColorHex, 0x2a2623),
+    roughness: activeStageConfig.flatFrame.footRoughness,
+    metalness: 0.08,
+  });
+
+  const rearCordMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.flatFrame.cordColorHex, 0x171513),
+    roughness: 0.74,
+    metalness: 0.1,
+  });
+
+  function rebuildPlaqueTexture() {
+    plaqueTexture.dispose();
+    plaqueTexture = new THREE.CanvasTexture(texEngine.plaqueCanvas);
+    plaqueTexture.colorSpace = THREE.SRGBColorSpace;
+    plaqueTexture.wrapS = THREE.ClampToEdgeWrapping;
+    plaqueTexture.wrapT = THREE.ClampToEdgeWrapping;
+    plaqueTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 1);
+    plaqueFaceMat.map = plaqueTexture;
+    plaqueFaceMat.emissiveMap = plaqueTexture;
+    plaqueFaceMat.needsUpdate = true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Framed Light Plaque Group (live geometry rebuild only on flip / dim change)
   // ---------------------------------------------------------------------------
   const plaqueGroup = new THREE.Group();
   plaqueGroup.visible = false;
   scene.add(plaqueGroup);
   let builtPlaqueOrientation = null;
+  let builtPlaqueDimKey = null;
   let plaqueFloorY = -0.82;
+  let plaqueOuterWidthUnit = 1.27;
 
-  function buildPlaqueMesh(orientation) {
-    disposeObjectGroup(plaqueGroup);
+  function buildPlaqueMesh(orientation, liveCfg = activeStageConfig) {
+    disposeGroupGeometries(plaqueGroup);
     builtPlaqueOrientation = orientation;
+    builtPlaqueDimKey = getPlaqueDimKey(liveCfg, orientation);
 
-    const liveCfg = getStudioDisplayConfig();
     const pDim = liveCfg.dimensions.plaque;
     const face = orientation === 'landscape' ? pDim.landscape : pDim.portrait;
     const ratios = pDim.steppedFrameRatios;
@@ -503,7 +712,7 @@ export function createStage3D(hostEl, options = {}) {
     const faceH = face.heightMm * MM_TO_UNIT;
     const shortEdge = Math.min(faceW, faceH);
     const outerB = shortEdge * ratios.outerBorder;
-    const innerStep = shortEdge * ratios.innerStep;
+    const innerStep = Math.min(outerB * 0.85, shortEdge * ratios.innerStep);
     const depth = pDim.depthMm * MM_TO_UNIT;
     const outerW = faceW + outerB * 2;
     const outerH = faceH + outerB * 2;
@@ -513,58 +722,31 @@ export function createStage3D(hostEl, options = {}) {
 
     const frameCenterY = 0.02;
     plaqueFloorY = frameCenterY - outerH / 2 - footH * 0.42;
-
-    const ivoryOuterMat = new THREE.MeshStandardMaterial({
-      color: config.lighting.frameIvoryColor,
-      emissive: new THREE.Color(config.lighting.frameIvoryEmissive),
-      emissiveIntensity: config.lighting.frameIvoryEmissiveIntensity,
-      roughness: 0.48,
-      metalness: 0.0,
-    });
-
-    const ivoryStepMat = new THREE.MeshStandardMaterial({
-      color: 0xf7efe0,
-      emissive: new THREE.Color(0xfff0d8),
-      emissiveIntensity: config.lighting.frameIvoryEmissiveIntensity + 0.14,
-      roughness: 0.44,
-      metalness: 0.0,
-    });
-
-    const backHousingMat = new THREE.MeshStandardMaterial({
-      color: 0xe9dec9,
-      emissive: new THREE.Color(0xffeacc),
-      emissiveIntensity: 0.24,
-      roughness: 0.56,
-      metalness: 0.0,
-    });
-
-    const footMat = new THREE.MeshStandardMaterial({
-      color: config.lighting.plaqueFootColor,
-      roughness: 0.78,
-      metalness: 0.08,
-    });
+    plaqueOuterWidthUnit = outerW;
 
     const addFrameRing = (innerW, innerH, borderW, ringDepth, zFront, mat) => {
-      const zCenter = zFront - ringDepth / 2;
-      const totalW = innerW + borderW * 2;
+      const safeBorder = Math.max(0.004, borderW);
+      const safeDepth = Math.max(0.01, ringDepth);
+      const zCenter = zFront - safeDepth / 2;
+      const totalW = innerW + safeBorder * 2;
       // Top & bottom bars
-      const tbGeo = new THREE.BoxGeometry(totalW, borderW, ringDepth);
+      const tbGeo = new THREE.BoxGeometry(totalW, safeBorder, safeDepth);
       const topBar = new THREE.Mesh(tbGeo, mat);
-      topBar.position.set(0, frameCenterY + innerH / 2 + borderW / 2, zCenter);
+      topBar.position.set(0, frameCenterY + innerH / 2 + safeBorder / 2, zCenter);
       plaqueGroup.add(topBar);
 
-      const botBar = new THREE.Mesh(tbGeo.clone(), mat);
-      botBar.position.set(0, frameCenterY - innerH / 2 - borderW / 2, zCenter);
+      const botBar = new THREE.Mesh(tbGeo, mat);
+      botBar.position.set(0, frameCenterY - innerH / 2 - safeBorder / 2, zCenter);
       plaqueGroup.add(botBar);
 
       // Left & right bars
-      const lrGeo = new THREE.BoxGeometry(borderW, innerH, ringDepth);
+      const lrGeo = new THREE.BoxGeometry(safeBorder, innerH, safeDepth);
       const leftBar = new THREE.Mesh(lrGeo, mat);
-      leftBar.position.set(-(innerW / 2 + borderW / 2), frameCenterY, zCenter);
+      leftBar.position.set(-(innerW / 2 + safeBorder / 2), frameCenterY, zCenter);
       plaqueGroup.add(leftBar);
 
-      const rightBar = new THREE.Mesh(lrGeo.clone(), mat);
-      rightBar.position.set(innerW / 2 + borderW / 2, frameCenterY, zCenter);
+      const rightBar = new THREE.Mesh(lrGeo, mat);
+      rightBar.position.set(innerW / 2 + safeBorder / 2, frameCenterY, zCenter);
       plaqueGroup.add(rightBar);
     };
 
@@ -572,7 +754,14 @@ export function createStage3D(hostEl, options = {}) {
     const outerRingW = outerB - innerStep;
 
     // Outer stepped gallery border (proud front edge)
-    addFrameRing(faceW + innerStep * 2, faceH + innerStep * 2, outerRingW, depth * ratios.outerDepth, frontZ, ivoryOuterMat);
+    addFrameRing(
+      faceW + innerStep * 2,
+      faceH + innerStep * 2,
+      outerRingW,
+      depth * ratios.outerDepth,
+      frontZ,
+      ivoryOuterMat
+    );
 
     // Inner recessed bevel step surrounding the glowing photo panel
     addFrameRing(
@@ -586,15 +775,7 @@ export function createStage3D(hostEl, options = {}) {
 
     // Glowing translucent 4000K photo face
     const faceZ = frontZ - depth * ratios.faceRecessOffset;
-    const faceMat = new THREE.MeshStandardMaterial({
-      map: plaqueTexture,
-      emissiveMap: plaqueTexture,
-      emissive: new THREE.Color(0xffffff),
-      emissiveIntensity: liveCfg.lighting.emissiveIntensity,
-      roughness: 0.5,
-      metalness: 0.0,
-    });
-    const faceMesh = new THREE.Mesh(new THREE.PlaneGeometry(faceW, faceH), faceMat);
+    const faceMesh = new THREE.Mesh(new THREE.PlaneGeometry(faceW, faceH), plaqueFaceMat);
     faceMesh.position.set(0, frameCenterY, faceZ);
     plaqueGroup.add(faceMesh);
 
@@ -610,38 +791,36 @@ export function createStage3D(hostEl, options = {}) {
     // Soft warm rear ambient panel inset on the back
     const rearGlow = new THREE.Mesh(
       new THREE.PlaneGeometry(faceW * 0.88, faceH * 0.88),
-      new THREE.MeshBasicMaterial({ color: 0xf7e7cc })
+      rearGlowMat
     );
     rearGlow.rotation.y = Math.PI;
     rearGlow.position.set(0, frameCenterY, -frontZ - 0.001);
     plaqueGroup.add(rearGlow);
 
     // Subtle dark rear USB stub centered near bottom edge of plaque back
-    const rearCordMat = new THREE.MeshStandardMaterial({
-      color: config.lighting.cordColor,
-      roughness: 0.74,
-      metalness: 0.1,
-    });
     const plaquePlug = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.04, 0.045), rearCordMat);
     plaquePlug.position.set(0, frameCenterY - outerH / 2 + 0.06, -frontZ - 0.02);
     plaqueGroup.add(plaquePlug);
 
-    // Two matte charcoal tabletop stand feet gripping the bottom frame rail
+    // Two matte tabletop stand feet gripping the bottom frame rail
     const footOffsetX = outerW * (0.5 - pDim.foot.insetRatio);
+    const baseFootGeo = new THREE.BoxGeometry(footW, footH * 0.52, footD);
+    const cheekH = footH * 0.85;
+    const cheekT = 0.028;
+    const frontCheekGeo = new THREE.BoxGeometry(footW, cheekH, cheekT);
+    const backCheekGeo = new THREE.BoxGeometry(footW, cheekH * 1.15, cheekT);
+
     for (const sign of [-1, 1]) {
       const foot = new THREE.Group();
-      const baseFoot = new THREE.Mesh(new THREE.BoxGeometry(footW, footH * 0.52, footD), footMat);
+      const baseFoot = new THREE.Mesh(baseFootGeo, footMat);
       baseFoot.position.y = plaqueFloorY + footH * 0.26;
       foot.add(baseFoot);
 
-      // Front & back cradle cheeks hugging the stepped frame cleanly
-      const cheekH = footH * 0.85;
-      const cheekT = 0.028;
-      const frontCheek = new THREE.Mesh(new THREE.BoxGeometry(footW, cheekH, cheekT), footMat);
+      const frontCheek = new THREE.Mesh(frontCheekGeo, footMat);
       frontCheek.position.set(0, plaqueFloorY + footH * 0.52 + cheekH * 0.42, depth / 2 + cheekT * 0.46);
       foot.add(frontCheek);
 
-      const backCheek = new THREE.Mesh(new THREE.BoxGeometry(footW, cheekH * 1.15, cheekT), footMat);
+      const backCheek = new THREE.Mesh(backCheekGeo, footMat);
       backCheek.position.set(0, plaqueFloorY + footH * 0.52 + cheekH * 0.5, -(depth / 2 + cheekT * 0.46));
       foot.add(backCheek);
 
@@ -650,23 +829,104 @@ export function createStage3D(hostEl, options = {}) {
     }
   }
 
+  function syncLightingAndMaterials(liveCfg) {
+    const opt = liveCfg.optics;
+    const cyl = liveCfg.cylinder;
+    const frm = liveCfg.flatFrame;
+    const isSolidRear = cyl.rearWallMode === 'solid';
+
+    // Renderer tone mapping exposure
+    renderer.toneMappingExposure = opt.toneMappingExposure;
+
+    // Scene & internal 4000K lights
+    ambientLight.color.setHex(hexToInt(opt.ambientLightHex, 0xeadfce));
+    ambientLight.intensity = opt.ambientLightIntensity;
+    keyLight.color.setHex(hexToInt(opt.keyLightHex, 0xfff6e9));
+    keyLight.intensity = opt.keyLightIntensity;
+    rimLight.color.setHex(hexToInt(opt.rimLightHex, 0xd9e0eb));
+    rimLight.intensity = opt.rimLightIntensity;
+    internalLight.color.setHex(hexToInt(opt.internalLightHex, 0xfff1dc));
+
+    // Cylinder shell, rim, skirt & puck base materials
+    const emissiveHexInt = hexToInt(opt.emissiveHex, 0xffffff);
+    outerShellMat.emissive.setHex(emissiveHexInt);
+    outerShellMat.emissiveIntensity = opt.emissiveIntensity;
+
+    innerShellMat.color.setHex(hexToInt(opt.filamentHex, 0xfff0d6));
+    innerShellMat.emissive.setHex(hexToInt(opt.backlightHex, 0xffe9c4));
+    innerShellMat.emissiveIntensity = isSolidRear ? 0.52 : 0.85;
+    innerDiffuserMat.color.setHex(hexToInt(opt.backlightHex, 0xfff4df));
+
+    const topRimColorInt = hexToInt(cyl.topRimColorHex, 0xfff5e4);
+    const topRimEmissiveInt = hexToInt(cyl.topRimEmissiveHex, 0xffefd6);
+    topRimMat.color.setHex(topRimColorInt);
+    topRimMat.emissive.setHex(topRimEmissiveInt);
+    topRimMat.emissiveIntensity = isSolidRear
+      ? cyl.topRimEmissiveIntensity * 0.45
+      : cyl.topRimEmissiveIntensity;
+
+    bottomSkirtMat.color.setHex(isSolidRear ? 0x2e2822 : topRimColorInt);
+    bottomSkirtMat.emissive.setHex(topRimEmissiveInt);
+    bottomSkirtMat.emissiveIntensity = isSolidRear
+      ? 0.08
+      : cyl.topRimEmissiveIntensity * 0.72;
+
+    baseMat.color.setHex(hexToInt(cyl.baseColorHex, 0x221f1c));
+    baseMat.roughness = cyl.baseRoughness;
+    seatGlowMat.color.setHex(hexToInt(opt.backlightHex, 0xffebd0));
+    seatGlowMat.opacity = isSolidRear ? 0.14 : 0.36;
+    cordMat.color.setHex(hexToInt(cyl.cordColorHex, 0x171513));
+
+    // Plaque face, stepped ivory frame & tabletop feet materials
+    plaqueFaceMat.emissive.setHex(emissiveHexInt);
+    plaqueFaceMat.emissiveIntensity = opt.emissiveIntensity;
+
+    const frameEmissiveInt = hexToInt(frm.frameEmissiveHex, 0xffeed3);
+    ivoryOuterMat.color.setHex(hexToInt(frm.frameColorHex, 0xf4ead9));
+    ivoryOuterMat.emissive.setHex(frameEmissiveInt);
+    ivoryOuterMat.emissiveIntensity = frm.frameEmissiveIntensity;
+    ivoryOuterMat.roughness = frm.frameRoughness;
+
+    ivoryStepMat.color.setHex(hexToInt(frm.frameStepColorHex, 0xf7efe0));
+    ivoryStepMat.emissive.setHex(frameEmissiveInt);
+    ivoryStepMat.emissiveIntensity = clamp(frm.frameEmissiveIntensity + 0.14, 0, 2.2);
+    ivoryStepMat.roughness = clamp(frm.frameRoughness - 0.04, 0.05, 1);
+
+    backHousingMat.color.setHex(hexToInt(frm.frameBackColorHex, 0xe9dec9));
+    backHousingMat.emissive.setHex(frameEmissiveInt);
+    backHousingMat.emissiveIntensity = clamp(frm.frameEmissiveIntensity * 0.86, 0, 1.8);
+    backHousingMat.roughness = clamp(frm.frameRoughness + 0.08, 0.05, 1);
+
+    rearGlowMat.color.setHex(hexToInt(frm.frameStepColorHex, 0xf7e7cc));
+
+    footMat.color.setHex(hexToInt(frm.footColorHex, 0x2a2623));
+    footMat.roughness = frm.footRoughness;
+    rearCordMat.color.setHex(hexToInt(frm.cordColorHex, 0x171513));
+  }
+
+  // Initial cylinder geometry & calibrated lighting/materials
+  buildCylinderMesh(activeStageConfig);
+  syncLightingAndMaterials(activeStageConfig);
+
   // ---------------------------------------------------------------------------
   // Damped Spherical Camera Orbit + Wheel Zoom + 2-Finger Pinch (3D canvas ONLY)
   // ---------------------------------------------------------------------------
+  const camCfg = activeStageConfig.camera;
   const camState = {
-    theta: config.camera.cylinder.defaultThetaDeg * DEG2RAD,
-    targetTheta: config.camera.cylinder.defaultThetaDeg * DEG2RAD,
-    phi: config.camera.cylinder.defaultPhiDeg * DEG2RAD,
-    targetPhi: config.camera.cylinder.defaultPhiDeg * DEG2RAD,
-    radius: config.camera.cylinder.radius,
-    targetRadius: config.camera.cylinder.radius,
-    minRadius: config.camera.cylinder.minRadius,
-    maxRadius: config.camera.cylinder.maxRadius,
-    targetY: config.camera.cylinder.targetY,
-    currentTargetY: config.camera.cylinder.targetY,
+    theta: camCfg.cylinder.defaultThetaDeg * DEG2RAD,
+    targetTheta: camCfg.cylinder.defaultThetaDeg * DEG2RAD,
+    phi: camCfg.cylinder.defaultPhiDeg * DEG2RAD,
+    targetPhi: camCfg.cylinder.defaultPhiDeg * DEG2RAD,
+    radius: camCfg.cylinder.radius,
+    targetRadius: camCfg.cylinder.radius,
+    minRadius: camCfg.cylinder.minRadius,
+    maxRadius: camCfg.cylinder.maxRadius,
+    targetY: camCfg.cylinder.targetY,
+    currentTargetY: camCfg.cylinder.targetY,
   };
 
   let currentProductId = 'lamp-1';
+  let lastState = null;
   let hasNotifiedOrbit = false;
   const activePointers = new Map();
   let dragStartDist = 0;
@@ -681,8 +941,7 @@ export function createStage3D(hostEl, options = {}) {
   }
 
   function shortestAngleDeltaRad(fromRad, toRad) {
-    let d = ((toRad - fromRad + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
-    return d;
+    return ((((toRad - fromRad + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) - Math.PI;
   }
 
   function swingCameraTo(deg, phiDeg) {
@@ -690,7 +949,9 @@ export function createStage3D(hostEl, options = {}) {
     const delta = shortestAngleDeltaRad(camState.targetTheta, desiredRad);
     camState.targetTheta += delta;
     if (Number.isFinite(phiDeg)) {
-      camState.targetPhi = clamp(phiDeg, config.camera.minPhiDeg, config.camera.maxPhiDeg) * DEG2RAD;
+      camState.targetPhi =
+        clamp(phiDeg, activeStageConfig.camera.minPhiDeg, activeStageConfig.camera.maxPhiDeg) *
+        DEG2RAD;
     }
   }
 
@@ -714,12 +975,13 @@ export function createStage3D(hostEl, options = {}) {
   }
 
   function resetCameraForProduct(productId, orientation = 'portrait', instant = false) {
+    const c = activeStageConfig.camera;
     const preset =
       productId === 'frame-1'
         ? orientation === 'landscape'
-          ? config.camera.plaqueLandscape
-          : config.camera.plaquePortrait
-        : config.camera.cylinder;
+          ? c.plaqueLandscape
+          : c.plaquePortrait
+        : c.cylinder;
 
     const framing = applyResponsiveFraming(preset);
     camState.minRadius = preset.minRadius;
@@ -763,8 +1025,8 @@ export function createStage3D(hostEl, options = {}) {
       camState.targetTheta -= dx * 0.0075;
       camState.targetPhi = clamp(
         camState.targetPhi - dy * 0.0055,
-        config.camera.minPhiDeg * DEG2RAD,
-        config.camera.maxPhiDeg * DEG2RAD
+        activeStageConfig.camera.minPhiDeg * DEG2RAD,
+        activeStageConfig.camera.maxPhiDeg * DEG2RAD
       );
       notifyOrbitIfMoved();
     } else if (activePointers.size === 2) {
@@ -838,7 +1100,7 @@ export function createStage3D(hostEl, options = {}) {
     if (disposed) return;
     rafId = requestAnimationFrame(renderLoop);
 
-    const k = config.camera.damping;
+    const k = activeStageConfig.camera.damping;
     camState.theta += (camState.targetTheta - camState.theta) * k;
     camState.phi += (camState.targetPhi - camState.phi) * k;
     camState.radius += (camState.targetRadius - camState.radius) * k;
@@ -857,19 +1119,76 @@ export function createStage3D(hostEl, options = {}) {
   renderLoop();
 
   function syncTablePosition(productId, orientation) {
+    const baseIntensity = activeStageConfig.optics.internalLightIntensity;
     if (productId === 'frame-1') {
       tableGroup.position.y = plaqueFloorY;
-      const sx = orientation === 'landscape' ? 1.32 : 1.04;
+      const widthScale = clamp(plaqueOuterWidthUnit / 1.27, 0.7, 1.8);
+      const sx = orientation === 'landscape' ? Math.max(1.18, widthScale * 1.04) : widthScale * 1.04;
       spillDisc.scale.set(sx, 0.72, 1);
+      spillDisc.material.opacity = 0.62;
       contactShadow.scale.set(sx * 0.96, 0.42, 1);
       internalLight.position.set(0, 0.04, 0.42);
-      internalLight.intensity = 1.65;
+      internalLight.intensity = baseIntensity * 0.6875; // 1.65 when default 2.4
     } else {
       tableGroup.position.y = cylFloorY;
-      spillDisc.scale.set(1, 1, 1);
-      contactShadow.scale.set(0.88, 0.88, 1);
+      spillDisc.scale.set(cylBaseScale, cylBaseScale, 1);
+      spillDisc.material.opacity = activeStageConfig.cylinder.rearWallMode === 'solid' ? 0.44 : 0.62;
+      contactShadow.scale.set(0.88 * cylBaseScale, 0.88 * cylBaseScale, 1);
       internalLight.position.set(0, 0.1, 0);
-      internalLight.intensity = config.lighting.internalLightIntensity;
+      internalLight.intensity = baseIntensity;
+    }
+  }
+
+  /**
+   * Apply a live `studio_display_config/active` calibration cleanly without resetting
+   * the user's camera angle or uploaded photos. Rebuilds mesh geometries ONLY when
+   * physical dimensions change.
+   *
+   * @param {object} [nextConfig]
+   * @param {object} [stateOverride]
+   */
+  function applyStudioDisplayConfig(nextConfig, stateOverride) {
+    const liveCfg = normalizeStageConfig(nextConfig);
+    activeStageConfig = liveCfg;
+
+    // 1. Rebuild Beer-Lambert 4000K optical LUT
+    rebuildOpticalLut(liveCfg);
+
+    // 2. Update exposure, 4000K lights, and all cylinder/plaque materials in place
+    syncLightingAndMaterials(liveCfg);
+
+    // 3. Rebuild cylinder geometry ONLY if cylinder/base dimensions changed
+    if (getCylinderDimKey(liveCfg) !== builtCylDimKey) {
+      buildCylinderMesh(liveCfg);
+    }
+
+    // 4. Rebuild plaque geometry ONLY if already built (or active) AND dimensions changed
+    const targetState = stateOverride || lastState;
+    const activeOrientation = targetState?.orientation || builtPlaqueOrientation || 'portrait';
+    const shouldCheckPlaque =
+      targetState?.productId === 'frame-1' || builtPlaqueOrientation !== null;
+    if (shouldCheckPlaque && getPlaqueDimKey(liveCfg, activeOrientation) !== builtPlaqueDimKey) {
+      buildPlaqueMesh(activeOrientation, liveCfg);
+    }
+
+    // 5. Re-anchor tabletop & internal light WITHOUT touching `camState`
+    if (targetState) {
+      lastState = targetState;
+      if (targetState.productId === 'frame-1') {
+        const prevW = texEngine.plaqueCanvas.width;
+        const prevH = texEngine.plaqueCanvas.height;
+        texEngine.updatePlaqueTexture(targetState, liveCfg);
+        if (texEngine.plaqueCanvas.width !== prevW || texEngine.plaqueCanvas.height !== prevH) {
+          rebuildPlaqueTexture();
+        }
+        plaqueTexture.needsUpdate = true;
+      } else {
+        texEngine.updateCylinderTexture(targetState, liveCfg);
+        cylTexture.needsUpdate = true;
+      }
+      syncTablePosition(targetState.productId, targetState.orientation);
+    } else {
+      syncTablePosition(currentProductId, activeOrientation);
     }
   }
 
@@ -877,16 +1196,26 @@ export function createStage3D(hostEl, options = {}) {
     isWebGL: true,
 
     updateFromState(state) {
-      const liveConfig = getStudioDisplayConfig();
+      lastState = state;
       const prevProduct = currentProductId;
       currentProductId = state.productId;
 
       if (state.productId === 'frame-1') {
         const orientationChanged = builtPlaqueOrientation !== state.orientation;
-        texEngine.updatePlaqueTexture(state);
-        if (orientationChanged) {
+        const dimChanged =
+          getPlaqueDimKey(activeStageConfig, state.orientation) !== builtPlaqueDimKey;
+        const prevW = texEngine.plaqueCanvas.width;
+        const prevH = texEngine.plaqueCanvas.height;
+        texEngine.updatePlaqueTexture(state, activeStageConfig);
+        if (
+          orientationChanged ||
+          texEngine.plaqueCanvas.width !== prevW ||
+          texEngine.plaqueCanvas.height !== prevH
+        ) {
           rebuildPlaqueTexture();
-          buildPlaqueMesh(state.orientation);
+        }
+        if (orientationChanged || dimChanged) {
+          buildPlaqueMesh(state.orientation, activeStageConfig);
         }
         plaqueTexture.needsUpdate = true;
         cylGroup.visible = false;
@@ -896,8 +1225,10 @@ export function createStage3D(hostEl, options = {}) {
           resetCameraForProduct('frame-1', state.orientation, false);
         }
       } else {
-        outerShellMat.emissiveIntensity = liveConfig.lighting.emissiveIntensity;
-        texEngine.updateCylinderTexture(state);
+        if (getCylinderDimKey(activeStageConfig) !== builtCylDimKey) {
+          buildCylinderMesh(activeStageConfig);
+        }
+        texEngine.updateCylinderTexture(state, activeStageConfig);
         cylTexture.needsUpdate = true;
         cylGroup.visible = true;
         plaqueGroup.visible = false;
@@ -916,21 +1247,11 @@ export function createStage3D(hostEl, options = {}) {
       resetCameraForProduct(productId, orientation, false);
     },
 
-    /** Re-apply remote `studio_display_config/active` overrides without disrupting camera orbit. */
+    applyStudioDisplayConfig,
+
+    /** Backwards-compatible wrapper around `applyStudioDisplayConfig`. */
     refreshDisplayConfig(state) {
-      if (!state) return;
-      const liveConfig = getStudioDisplayConfig();
-      outerShellMat.emissiveIntensity = liveConfig.lighting.emissiveIntensity;
-      if (state.productId === 'frame-1') {
-        texEngine.updatePlaqueTexture(state);
-        rebuildPlaqueTexture();
-        buildPlaqueMesh(state.orientation);
-        plaqueTexture.needsUpdate = true;
-        syncTablePosition('frame-1', state.orientation);
-      } else {
-        texEngine.updateCylinderTexture(state);
-        cylTexture.needsUpdate = true;
-      }
+      applyStudioDisplayConfig(getStudioDisplayConfig(), state);
     },
 
     dispose() {
@@ -942,9 +1263,28 @@ export function createStage3D(hostEl, options = {}) {
       dom.removeEventListener('pointerup', onPointerUp);
       dom.removeEventListener('pointercancel', onPointerUp);
       dom.removeEventListener('wheel', onWheel);
-      disposeObjectGroup(cylGroup);
-      disposeObjectGroup(plaqueGroup);
+      disposeGroupGeometries(cylGroup);
+      disposeGroupGeometries(plaqueGroup);
       disposeObjectGroup(tableGroup);
+      for (const mat of [
+        outerShellMat,
+        innerShellMat,
+        innerDiffuserMat,
+        topRimMat,
+        bottomSkirtMat,
+        baseMat,
+        seatGlowMat,
+        cordMat,
+        ivoryOuterMat,
+        ivoryStepMat,
+        backHousingMat,
+        rearGlowMat,
+        plaqueFaceMat,
+        footMat,
+        rearCordMat,
+      ]) {
+        mat.dispose();
+      }
       cylTexture.dispose();
       plaqueTexture.dispose();
       spillTex.dispose();

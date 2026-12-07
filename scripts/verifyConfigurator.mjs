@@ -17,12 +17,27 @@ import { productCatalog } from '../src/config/productCatalog.js';
 import {
   STUDIO_DISPLAY_CONFIG_COLLECTION,
   STUDIO_DISPLAY_CONFIG_DOC,
+  STUDIO_DISPLAY_CONFIG_SCHEMA_VERSION,
+  STUDIO_DISPLAY_CONFIG_STORAGE_KEY,
+  clearCachedStudioDisplayConfig,
   defaultStudioDisplayConfig,
   getStudioDisplayConfig,
+  getStudioDisplaySyncMeta,
   hydrateStudioDisplayConfig,
+  loadCachedStudioDisplayConfig,
   loadLiveStudioDisplayConfig,
   mergeStudioDisplayConfig,
+  resolveStudioDisplayConfig,
 } from '../src/config/studioDisplayConfig.js';
+import {
+  LUT_B,
+  LUT_G,
+  LUT_R,
+  computeBeerLambertRgb,
+  computeRearWallRgb,
+  get4000KLut,
+  rebuildOpticalLut,
+} from '../src/engines/litTextureEngine.js';
 import {
   aspectRatioForWrapDeg,
   clampCropToWrapRange,
@@ -73,7 +88,11 @@ import {
   hasAllRequiredPhotos,
   parseDeepLinkParams,
 } from '../src/state/intakeStore.js';
-import { buildSellerShareUrl } from '../src/ui/sellerQuickLinks.js';
+import {
+  buildSellerShareUrl,
+  formatCalibrationReadout,
+  formatCalibrationStatusLabel,
+} from '../src/ui/sellerQuickLinks.js';
 
 const ROOT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -319,6 +338,338 @@ async function testLiveDisplayConfigHydration() {
 
   // Restore defaults for downstream checks
   mergeStudioDisplayConfig(null);
+}
+
+function assertMonotonicValidLut(lutResult, label) {
+  assert.equal(lutResult.r.length, 256, `${label}: LUT_R must have 256 entries`);
+  assert.equal(lutResult.g.length, 256, `${label}: LUT_G must have 256 entries`);
+  assert.equal(lutResult.b.length, 256, `${label}: LUT_B must have 256 entries`);
+  assert.equal(lutResult.rgb.length, 768, `${label}: interleaved LUT must have 768 entries`);
+
+  for (let i = 0; i < 256; i += 1) {
+    for (const [chName, arr] of [
+      ['R', lutResult.r],
+      ['G', lutResult.g],
+      ['B', lutResult.b],
+    ]) {
+      const val = arr[i];
+      assert.ok(
+        Number.isFinite(val) && !Number.isNaN(val) && val >= 0 && val <= 255,
+        `${label}: ${chName}[${i}] out of range or NaN (${val})`
+      );
+      if (i > 0) {
+        assert.ok(
+          val >= arr[i - 1],
+          `${label}: ${chName} not monotonic at index ${i} (${arr[i - 1]} -> ${val})`
+        );
+      }
+    }
+    assert.equal(lutResult.rgb[i * 3], lutResult.r[i]);
+    assert.equal(lutResult.rgb[i * 3 + 1], lutResult.g[i]);
+    assert.equal(lutResult.rgb[i * 3 + 2], lutResult.b[i]);
+  }
+  assert.ok(
+    lutResult.r[255] > lutResult.r[0],
+    `${label}: expected bright end (${lutResult.r[255]}) > dark end (${lutResult.r[0]})`
+  );
+  for (const c of lutResult.rearWallRgb) {
+    assert.ok(Number.isFinite(c) && !Number.isNaN(c) && c >= 0 && c <= 255);
+  }
+}
+
+async function testBeerLambertOpticalLutAndCalibrationSync() {
+  assert.equal(STUDIO_DISPLAY_CONFIG_SCHEMA_VERSION, '1.0');
+  assert.equal(STUDIO_DISPLAY_CONFIG_STORAGE_KEY, 'kk_studio_display_config_v1');
+
+  // 1. Default schema structure & Beer-Lambert LUT monotonicity
+  mergeStudioDisplayConfig(null);
+  const defCfg = getStudioDisplayConfig();
+  assert.equal(defCfg.schemaVersion, '1.0');
+  assert.equal(defCfg.publishedAt, null);
+  assert.equal(defCfg.optics.toneCurveLut.length, 256);
+  assert.equal(defCfg.optics.toneCurveLut[0], 0);
+  assert.equal(defCfg.optics.toneCurveLut[255], 255);
+  assert.equal(defCfg.cylinder.rearWallMode, 'diffused');
+  assert.equal(getStudioDisplaySyncMeta().source, 'default');
+
+  const defLut = rebuildOpticalLut(defCfg);
+  assertMonotonicValidLut(defLut, 'default Beer-Lambert');
+  assert.equal(LUT_R[0], defLut.r[0]);
+  assert.equal(LUT_G[128], defLut.g[128]);
+  assert.equal(LUT_B[255], defLut.b[255]);
+  assert.equal(get4000KLut(defCfg)[128 * 3], defLut.r[128]);
+
+  // 4000K warm-neutral highlight tint check (R >= G >= B)
+  assert.ok(defLut.r[255] >= defLut.g[255] && defLut.g[255] >= defLut.b[255]);
+  // Thinner lithophane transmits strictly more light than thicker lithophane
+  const thinRgb = computeBeerLambertRgb(0.8, defCfg.optics);
+  const midRgb = computeBeerLambertRgb(2.0, defCfg.optics);
+  const thickRgb = computeBeerLambertRgb(3.2, defCfg.optics);
+  assert.ok(thinRgb[0] > midRgb[0] && midRgb[0] > thickRgb[0]);
+
+  // 2. High vs low absorptionCoeff (lower k transmits brighter midtones than higher k)
+  const lowKCfg = resolveStudioDisplayConfig({
+    schemaVersion: '1.0',
+    optics: { minThicknessMm: 0.6, maxThicknessMm: 3.4, absorptionCoeff: 0.35 },
+  });
+  const highKCfg = resolveStudioDisplayConfig({
+    schemaVersion: '1.0',
+    optics: { minThicknessMm: 0.6, maxThicknessMm: 3.4, absorptionCoeff: 2.4 },
+  });
+  const lowKLut = rebuildOpticalLut(lowKCfg);
+  const highKLut = rebuildOpticalLut(highKCfg);
+  assertMonotonicValidLut(lowKLut, 'low absorptionCoeff (0.35)');
+  assertMonotonicValidLut(highKLut, 'high absorptionCoeff (2.4)');
+  assert.ok(
+    lowKLut.r[128] > highKLut.r[128],
+    `Expected low-k midtone (${lowKLut.r[128]}) > high-k midtone (${highKLut.r[128]})`
+  );
+
+  // Degenerate zero absorption fallback stays non-NaN and monotonic
+  const zeroK = rebuildOpticalLut({
+    ...defCfg,
+    optics: { ...defCfg.optics, absorptionCoeff: 0 },
+  });
+  assertMonotonicValidLut(zeroK, 'zero absorptionCoeff guard');
+
+  // 3. Custom 256-entry toneCurveLut (smooth S-curve + normalized 0..1 LUT + brightnessOffset)
+  const sCurve255 = Array.from({ length: 256 }, (_, i) => {
+    const x = i / 255;
+    const s = x * x * (3 - 2 * x);
+    return Math.round(s * 255);
+  });
+  const sCurveCfg = resolveStudioDisplayConfig({
+    schemaVersion: '1.0',
+    optics: {
+      toneCurveLut: sCurve255,
+      brightnessOffset: 0.08,
+      backlightHex: '#FFEED4',
+      filamentHex: '#F3E9D8',
+    },
+  });
+  const sCurveLut = rebuildOpticalLut(sCurveCfg);
+  assertMonotonicValidLut(sCurveLut, 'custom 0..255 S-curve + brightnessOffset');
+  assert.ok(sCurveLut.r[128] > defLut.r[128], 'Positive brightnessOffset should lift midtones');
+
+  const negOffsetCfg = resolveStudioDisplayConfig({
+    schemaVersion: '1.0',
+    optics: { brightnessOffset: -0.15 },
+  });
+  const negOffsetLut = rebuildOpticalLut(negOffsetCfg);
+  assertMonotonicValidLut(negOffsetLut, 'negative brightnessOffset');
+  assert.ok(negOffsetLut.r[128] < defLut.r[128], 'Negative brightnessOffset should darken midtones');
+
+  const unitCurve = Array.from({ length: 256 }, (_, i) => Number((i / 255).toFixed(4)));
+  const unitCfg = resolveStudioDisplayConfig({ optics: { toneCurveLut: unitCurve } });
+  approxEqual(unitCfg.optics.toneCurveLut[255], 255, 0.05, 'Normalized 0..1 LUT scaled to 255');
+  assertMonotonicValidLut(rebuildOpticalLut(unitCfg), 'normalized 0..1 toneCurveLut');
+
+  // 4. Cylinder rear wall modes: "solid" vs "diffused" & thickness attenuation
+  const diffusedThinCfg = resolveStudioDisplayConfig({
+    cylinder: { rearWallMode: 'diffused', rearWallThicknessMm: 1.0 },
+  });
+  const diffusedThickCfg = resolveStudioDisplayConfig({
+    cylinder: { rearWallMode: 'diffused', rearWallThicknessMm: 2.6 },
+  });
+  const solidCfg = resolveStudioDisplayConfig({
+    cylinder: { rearWallMode: 'solid', rearWallThicknessMm: 1.0 },
+  });
+  const rearThin = computeRearWallRgb(diffusedThinCfg);
+  const rearThick = computeRearWallRgb(diffusedThickCfg);
+  const rearSolid = computeRearWallRgb(solidCfg);
+  assert.equal(rearThin.mode, 'diffused');
+  assert.equal(rearThin.isDark, false);
+  assert.equal(rearSolid.mode, 'solid');
+  assert.equal(rearSolid.isDark, true);
+  assert.ok(
+    rearThin.rgb[0] > rearThick.rgb[0] && rearThick.rgb[0] > rearSolid.rgb[0],
+    `Expected diffused thin (${rearThin.rgb[0]}) > diffused thick (${rearThick.rgb[0]}) > solid (${rearSolid.rgb[0]})`
+  );
+  const solidLut = rebuildOpticalLut(solidCfg);
+  assertMonotonicValidLut(solidLut, 'solid rear wall mode');
+  assert.equal(solidLut.rearWallMode, 'solid');
+  assert.equal(solidLut.isDarkRearWall, true);
+
+  // 5. Safe fallback when malformed or partial Firestore config fields are merged
+  const malformed = resolveStudioDisplayConfig({
+    schemaVersion: '1.0',
+    publishedAt: 'not-a-valid-date',
+    optics: {
+      minThicknessMm: 4.5, // invalid: > 3.5
+      maxThicknessMm: 99, // invalid: > 8.0
+      absorptionCoeff: Number.NaN,
+      brightnessOffset: false, // boolean must not coerce to 0 over validation
+      backlightHex: 'not-hex',
+      filamentHex: '#12345',
+      toneCurveLut: [0, 128, 255], // wrong length
+      toneMappingExposure: -4,
+      emissiveIntensity: Infinity,
+      internalLightIntensity: '',
+      ambientLightIntensity: 'oops',
+    },
+    cylinder: {
+      diameterMm: -10,
+      heightMm: 9999,
+      topRimHeightMm: 'bad',
+      bottomSkirtMm: null,
+      rearWallMode: 'invisible-laser',
+      rearWallThicknessMm: 0,
+      baseDiameterMm: 5,
+      baseHeightMm: 200,
+      baseColorHex: {},
+      baseRoughness: 5.5,
+    },
+    flatFrame: {
+      portraitWidthMm: 10,
+      depthMm: -5,
+      borderWidthMm: 500,
+      frameColorHex: 'rgb(1,2,3)',
+      frameRoughness: -1,
+      frameEmissiveIntensity: 99,
+      footColorHex: 123456789,
+    },
+  });
+  assert.equal(malformed.publishedAt, null);
+  assert.equal(malformed.optics.minThicknessMm, defCfg.optics.minThicknessMm);
+  assert.equal(malformed.optics.maxThicknessMm, defCfg.optics.maxThicknessMm);
+  assert.equal(malformed.optics.absorptionCoeff, defCfg.optics.absorptionCoeff);
+  assert.equal(malformed.optics.backlightHex, defCfg.optics.backlightHex);
+  assert.equal(malformed.optics.filamentHex, defCfg.optics.filamentHex);
+  assert.equal(malformed.optics.toneCurveLut.length, 256);
+  assert.equal(malformed.optics.toneMappingExposure, defCfg.optics.toneMappingExposure);
+  assert.equal(malformed.optics.emissiveIntensity, defCfg.optics.emissiveIntensity);
+  assert.equal(malformed.optics.internalLightIntensity, defCfg.optics.internalLightIntensity);
+  assert.equal(malformed.optics.ambientLightIntensity, defCfg.optics.ambientLightIntensity);
+  assert.equal(malformed.cylinder.diameterMm, defCfg.cylinder.diameterMm);
+  assert.equal(malformed.cylinder.heightMm, defCfg.cylinder.heightMm);
+  assert.equal(malformed.cylinder.rearWallMode, 'diffused');
+  assert.equal(malformed.cylinder.rearWallThicknessMm, defCfg.cylinder.rearWallThicknessMm);
+  assert.equal(malformed.cylinder.baseColorHex, defCfg.cylinder.baseColorHex);
+  assert.equal(malformed.cylinder.baseRoughness, defCfg.cylinder.baseRoughness);
+  assert.equal(malformed.flatFrame.portraitWidthMm, defCfg.flatFrame.portraitWidthMm);
+  assert.equal(malformed.flatFrame.depthMm, defCfg.flatFrame.depthMm);
+  assert.equal(malformed.flatFrame.outerBorderRatio, defCfg.flatFrame.outerBorderRatio);
+  assert.equal(malformed.flatFrame.frameColorHex, defCfg.flatFrame.frameColorHex);
+  assert.equal(malformed.flatFrame.footColorHex, defCfg.flatFrame.footColorHex);
+
+  // LUT with 256 entries containing a single NaN or out-of-range value falls back cleanly
+  const badLut = Array.from({ length: 256 }, (_, i) => i);
+  badLut[100] = Number.NaN;
+  assert.deepEqual(
+    Array.from(resolveStudioDisplayConfig({ optics: { toneCurveLut: badLut } }).optics.toneCurveLut),
+    Array.from(defCfg.optics.toneCurveLut)
+  );
+  const badLutHigh = Array.from({ length: 256 }, (_, i) => i);
+  badLutHigh[200] = 300;
+  assert.deepEqual(
+    Array.from(resolveStudioDisplayConfig({ optics: { toneCurveLut: badLutHigh } }).optics.toneCurveLut),
+    Array.from(defCfg.optics.toneCurveLut)
+  );
+
+  // Inverted min/max thickness pair resets both cleanly to defaults
+  const invertedThick = resolveStudioDisplayConfig({
+    optics: { minThicknessMm: 2.8, maxThicknessMm: 2.4 },
+  });
+  assert.equal(invertedThick.optics.minThicknessMm, defCfg.optics.minThicknessMm);
+  assert.equal(invertedThick.optics.maxThicknessMm, defCfg.optics.maxThicknessMm);
+
+  // Partial update preserves untouched defaults & derives flatFrame border/step colors cleanly
+  const partialFrame = resolveStudioDisplayConfig({
+    publishedAt: { seconds: 1796581800, nanoseconds: 0 },
+    flatFrame: {
+      borderWidthMm: 12,
+      frameColorHex: '#efe2ce',
+      footColorHex: '#1c1917',
+    },
+    cylinder: {
+      diameterMm: 100,
+      baseColorHex: '#181512',
+      baseRoughness: 0.62,
+    },
+  });
+  assert.ok(partialFrame.publishedAt.startsWith('2026-'));
+  approxEqual(partialFrame.flatFrame.outerBorderRatio, 12 / 108, 1e-4, 'borderWidthMm -> ratio');
+  assert.equal(partialFrame.flatFrame.frameColorHex, '#EFE2CE');
+  assert.notEqual(partialFrame.flatFrame.frameStepColorHex, defCfg.flatFrame.frameStepColorHex);
+  assert.equal(partialFrame.flatFrame.footColorHex, '#1C1917');
+  assert.equal(partialFrame.dimensions.cylinder.diameterMm, 100);
+  assert.equal(partialFrame.dimensions.cylinder.baseDiameterMm, 109);
+  assert.equal(partialFrame.cylinder.baseColorHex, '#181512');
+  assert.equal(partialFrame.cylinder.baseRoughness, 0.62);
+
+  // 6. Positional hydrateStudioDisplayConfig(db, onUpdate, { force: true }) + localStorage round-trip
+  const memStorage = createMemoryStorage();
+  const publishedIso = '2026-12-06T20:15:00.000Z';
+  let seenCfg = null;
+  const res = await hydrateStudioDisplayConfig(
+    null,
+    (cfg) => {
+      seenCfg = cfg;
+    },
+    {
+      force: true,
+      storage: memStorage,
+      readDoc: async () => ({
+        schemaVersion: '1.0',
+        publishedAt: publishedIso,
+        optics: {
+          minThicknessMm: 0.7,
+          maxThicknessMm: 3.1,
+          absorptionCoeff: 1.15,
+          toneCurveLut: sCurve255,
+          toneMappingExposure: 1.08,
+        },
+        cylinder: {
+          rearWallMode: 'solid',
+          rearWallThicknessMm: 2.2,
+          baseColorHex: '#1f1c19',
+          baseRoughness: 0.82,
+        },
+        flatFrame: {
+          frameColorHex: '#f6ede0',
+          frameRoughness: 0.42,
+          footColorHex: '#201d1a',
+        },
+      }),
+    }
+  );
+  assert.equal(res.updated, true);
+  assert.equal(res.meta.source, 'live');
+  assert.equal(res.meta.publishedAt, publishedIso);
+  assert.ok(seenCfg && seenCfg.optics.absorptionCoeff === 1.15);
+  assert.ok(memStorage.getItem(STUDIO_DISPLAY_CONFIG_STORAGE_KEY));
+
+  // Verify seller bar badge & readout formatters for live, cache, and default states
+  assert.ok(formatCalibrationStatusLabel(res.meta).startsWith('Calibration: Live Synced'));
+  assert.equal(formatCalibrationReadout(res.config), '0.7–3.1 mm · Solid rear wall');
+
+  // Reset to defaults, then reload synchronously from localStorage cache
+  mergeStudioDisplayConfig(null);
+  assert.equal(getStudioDisplaySyncMeta().source, 'default');
+  assert.equal(formatCalibrationStatusLabel(), 'Calibration: Local Defaults');
+  assert.equal(formatCalibrationReadout(), '0.8–3.2 mm · Diffused rear wall (1.2 mm)');
+
+  const cached = loadCachedStudioDisplayConfig(memStorage);
+  assert.equal(cached.loaded, true);
+  assert.equal(cached.meta.source, 'cache');
+  assert.equal(cached.meta.publishedAt, publishedIso);
+  assert.equal(getStudioDisplayConfig().optics.minThicknessMm, 0.7);
+  assert.equal(getStudioDisplayConfig().optics.maxThicknessMm, 3.1);
+  assert.equal(getStudioDisplayConfig().cylinder.rearWallMode, 'solid');
+  assert.ok(formatCalibrationStatusLabel(cached.meta).startsWith('Calibration: Cached'));
+
+  // Corrupted cache JSON does not throw or corrupt state
+  clearCachedStudioDisplayConfig(memStorage);
+  assert.equal(memStorage.getItem(STUDIO_DISPLAY_CONFIG_STORAGE_KEY), null);
+  memStorage.setItem(STUDIO_DISPLAY_CONFIG_STORAGE_KEY, '{bad json!!!');
+  mergeStudioDisplayConfig(null);
+  const corrupt = loadCachedStudioDisplayConfig(memStorage);
+  assert.equal(corrupt.loaded, false);
+  assert.equal(getStudioDisplaySyncMeta().source, 'default');
+
+  // Restore defaults & LUT cache cleanly for downstream checks
+  mergeStudioDisplayConfig(null);
+  rebuildOpticalLut(getStudioDisplayConfig());
 }
 
 function testPhotoUploadPrepAndChunking() {
@@ -884,11 +1235,16 @@ function testPreservationRulesAndHostingSafety() {
   }
   assert.ok(existsSync(join(ROOT_DIR, 'public', 'samples', 'README.txt')));
 
+  // Verify stage3D exposes applyStudioDisplayConfig for live hardware & LUT sync
+  const stageSrc = readFileSync(join(ROOT_DIR, 'src', 'engines', 'stage3D.js'), 'utf8');
+  assert.ok(stageSrc.includes('applyStudioDisplayConfig'));
+
   // GEMINI.md concise (< 60 lines)
   const geminiSrc = readFileSync(join(ROOT_DIR, 'GEMINI.md'), 'utf8');
   assert.ok(geminiSrc.split(/\r?\n/).length < 60, 'GEMINI.md must stay under 60 lines');
   assert.ok(geminiSrc.includes('krause-kreations.web.app'));
   assert.ok(geminiSrc.includes('hosting:intake'));
+  assert.ok(geminiSrc.includes('studio_display_config/active'));
 
   // Zero mouse-wheel zoom on 2D cropper
   const cropperSrc = readFileSync(join(ROOT_DIR, 'src', 'engines', 'cropper2D.js'), 'utf8');
@@ -966,6 +1322,7 @@ function testPreservationRulesAndHostingSafety() {
 async function main() {
   testStudioConfigAndBrand();
   await testLiveDisplayConfigHydration();
+  await testBeerLambertOpticalLutAndCalibrationSync();
   testPhotoUploadPrepAndChunking();
   testZeroStretchCylinderWrapMath();
   testLiveClarityGuardTiers();
@@ -973,7 +1330,7 @@ async function main() {
   testDeepLinkParsingAndSellerUrls();
   await testSubmissionServiceAndFirestoreRulesContract();
   testPreservationRulesAndHostingSafety();
-  console.log('verifyConfigurator: ALL Phase 1 + Phase 2 checks passed cleanly!');
+  console.log('verifyConfigurator: ALL Phase 1 + Phase 2 + Phase 3 calibration checks passed cleanly!');
 }
 
 main().catch((err) => {
