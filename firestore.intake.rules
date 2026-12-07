@@ -1,0 +1,208 @@
+// ============================================================================
+// Krause Kreations — Lithophane Intake (Phase 2) Firestore Security Rules
+// ============================================================================
+// IMPORTANT — SAFE MERGE ONLY:
+// Do NOT deploy this file standalone to `lithophane-suite`, because replacing
+// the project's live rules file would wipe existing Lithophane Suite rules
+// (`customers`, `projects`, `user_preferences`, etc.).
+//
+// Merge the helper functions and the three `match` blocks below inside your
+// existing Lithophane Suite `firestore.rules` before accepting live orders:
+//   service cloud.firestore {
+//     match /databases/{database}/documents {
+//       // ... keep ALL existing Lithophane Suite rules 100% untouched ...
+//       // ... paste the helpers & match blocks below ...
+//     }
+//   }
+// ============================================================================
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isStudioOwner() {
+      return request.auth != null
+        && request.auth.token.email == 'andreaskrause1985@gmail.com';
+    }
+
+    function isValidSubmissionId(submissionId) {
+      return submissionId is string
+        && submissionId.size() >= 6
+        && submissionId.size() <= 64
+        && submissionId.matches('^[A-Za-z0-9_-]+$');
+    }
+
+    function isValidCustomerMap(customer) {
+      return customer is map
+        && customer.keys().hasOnly(['firstName', 'contactChannel', 'contactValue'])
+        && customer.keys().hasAll(['firstName', 'contactChannel', 'contactValue'])
+        && customer.firstName is string
+        && customer.firstName.size() >= 1
+        && customer.firstName.size() <= 80
+        && customer.contactChannel in ['messenger', 'email', 'sms']
+        && customer.contactValue is string
+        && customer.contactValue.size() >= 1
+        && customer.contactValue.size() <= 160;
+    }
+
+    function isValidNormalizedCrop(crop) {
+      return crop is map
+        && crop.keys().hasOnly(['x', 'y', 'w', 'h'])
+        && crop.keys().hasAll(['x', 'y', 'w', 'h'])
+        && crop.x is number && crop.x >= 0 && crop.x <= 1
+        && crop.y is number && crop.y >= 0 && crop.y <= 1
+        && crop.w is number && crop.w > 0 && crop.w <= 1
+        && crop.h is number && crop.h > 0 && crop.h <= 1;
+    }
+
+    function isValidPhotoSpec(spec) {
+      return spec is map
+        && spec.keys().hasOnly([
+          'slotIndex',
+          'slotLabel',
+          'filename',
+          'naturalWidth',
+          'naturalHeight',
+          'preparedWidth',
+          'preparedHeight',
+          'crop',
+          'wrapDeg',
+          'angleDeg',
+          'clarityLevel',
+          'thumbnailDataUrl',
+          'chunkCount'
+        ])
+        && spec.keys().hasAll([
+          'slotIndex',
+          'slotLabel',
+          'filename',
+          'naturalWidth',
+          'naturalHeight',
+          'preparedWidth',
+          'preparedHeight',
+          'crop',
+          'wrapDeg',
+          'angleDeg',
+          'clarityLevel',
+          'thumbnailDataUrl',
+          'chunkCount'
+        ])
+        && spec.slotIndex in [0, 1]
+        && spec.slotLabel is string && spec.slotLabel.size() >= 1 && spec.slotLabel.size() <= 60
+        && spec.filename is string && spec.filename.size() >= 1 && spec.filename.size() <= 160
+        && spec.naturalWidth is int && spec.naturalWidth >= 1 && spec.naturalWidth <= 30000
+        && spec.naturalHeight is int && spec.naturalHeight >= 1 && spec.naturalHeight <= 30000
+        && spec.preparedWidth is int && spec.preparedWidth >= 1 && spec.preparedWidth <= 2400
+        && spec.preparedHeight is int && spec.preparedHeight >= 1 && spec.preparedHeight <= 2400
+        && isValidNormalizedCrop(spec.crop)
+        && (spec.wrapDeg == null || (spec.wrapDeg is number && spec.wrapDeg >= 0 && spec.wrapDeg <= 360))
+        && spec.angleDeg is number && spec.angleDeg >= -180 && spec.angleDeg <= 180
+        && spec.clarityLevel in ['great', 'good', 'low']
+        && spec.thumbnailDataUrl is string
+        && spec.thumbnailDataUrl.size() <= 120000
+        && (
+          spec.thumbnailDataUrl.size() == 0
+          || (spec.thumbnailDataUrl.size() > 23 && spec.thumbnailDataUrl[0:23] == 'data:image/jpeg;base64,')
+        )
+        && spec.chunkCount is int && spec.chunkCount >= 1 && spec.chunkCount <= 40;
+    }
+
+    function isValidPhotoSpecsList(specs) {
+      return specs is list
+        && specs.size() >= 1
+        && specs.size() <= 2
+        && isValidPhotoSpec(specs[0])
+        && (specs.size() < 2 || isValidPhotoSpec(specs[1]));
+    }
+
+    function isValidIntakeSubmission(data, submissionId) {
+      return isValidSubmissionId(submissionId)
+        && data.keys().hasOnly([
+          'schemaVersion',
+          'status',
+          'orderRef',
+          'isRevision',
+          'createdAt',
+          'brand',
+          'productId',
+          'orientation',
+          'orientationAutoDetected',
+          'warmthTone',
+          'cyl2Mode',
+          'notes',
+          'customer',
+          'photoSpecs'
+        ])
+        && data.keys().hasAll([
+          'schemaVersion',
+          'status',
+          'orderRef',
+          'isRevision',
+          'createdAt',
+          'brand',
+          'productId',
+          'orientation',
+          'orientationAutoDetected',
+          'warmthTone',
+          'cyl2Mode',
+          'notes',
+          'customer',
+          'photoSpecs'
+        ])
+        && data.schemaVersion == '1.0'
+        && data.status == 'new'
+        && data.orderRef is string
+        && data.orderRef.size() >= 6
+        && data.orderRef.size() <= 16
+        && data.orderRef.matches('^KK-[A-Za-z0-9-]+$')
+        && data.isRevision is bool
+        && data.createdAt is timestamp
+        && data.createdAt == request.time
+        && data.brand == 'Krause Kreations'
+        && data.productId in ['lamp-1', 'lamp-2', 'frame-1']
+        && data.orientation in ['portrait', 'landscape']
+        && data.orientationAutoDetected is bool
+        && data.warmthTone == '4000K'
+        && (data.cyl2Mode == null || data.cyl2Mode in ['front', 'opposite', 'custom'])
+        && data.notes is string
+        && data.notes.size() <= 1000
+        && isValidCustomerMap(data.customer)
+        && isValidPhotoSpecsList(data.photoSpecs);
+    }
+
+    function isValidPhotoChunk(data, submissionId, chunkId) {
+      return isValidSubmissionId(submissionId)
+        && data.keys().hasOnly(['slotIndex', 'chunkIndex', 'data'])
+        && data.keys().hasAll(['slotIndex', 'chunkIndex', 'data'])
+        && data.slotIndex in [0, 1]
+        && data.chunkIndex is int
+        && data.chunkIndex >= 0
+        && data.chunkIndex < 40
+        && chunkId == string(data.slotIndex) + '_' + string(data.chunkIndex)
+        && data.data is string
+        && data.data.size() > 0
+        && data.data.size() <= 700000;
+    }
+
+    // Write-only customer dropbox: anonymous buyers can ONLY `create` validated
+    // orders & chunks; read, update, and delete are restricted to the studio owner.
+    match /intake_submissions/{submissionId} {
+      allow create: if isStudioOwner()
+        || isValidIntakeSubmission(request.resource.data, submissionId);
+      allow read, update, delete: if isStudioOwner();
+
+      match /photo_chunks/{chunkId} {
+        allow create: if isStudioOwner()
+          || isValidPhotoChunk(request.resource.data, submissionId, chunkId);
+        allow read, update, delete: if isStudioOwner();
+      }
+    }
+
+    // Public-read live 4000K display calibration published by Lithophane Suite (`active` doc).
+    match /studio_display_config/{docId} {
+      allow read: if true;
+      allow write: if isStudioOwner();
+    }
+  }
+}

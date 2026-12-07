@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "lithophane-suite"
+  },
+  "targets": {
+    "lithophane-suite": {
+      "hosting": {
+        "intake": [
+          "krause-kreations"
+        ]
+      }
+    }
+  }
+}
