@@ -87,7 +87,7 @@ export function formatCalibrationReadout(config = getStudioDisplayConfig()) {
   const rearText =
     mode === 'solid'
       ? 'Solid rear wall'
-      : `Diffused rear wall (${formatMm(config?.cylinder?.rearWallThicknessMm ?? 1.2)} mm)`;
+      : `Diffused rear wall (${formatMm(config?.cylinder?.rearWallThicknessMm ?? 2.4)} mm)`;
   return `${minT}–${maxT} mm · ${rearText}`;
 }
 

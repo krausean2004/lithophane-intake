@@ -33,7 +33,10 @@ import {
   LUT_B,
   LUT_G,
   LUT_R,
+  applyACESFilmic,
+  computeBeerLambertLinear,
   computeBeerLambertRgb,
+  computeCavityGlowRgb,
   computeRearWallRgb,
   get4000KLut,
   rebuildOpticalLut,
@@ -243,13 +246,34 @@ function testStudioConfigAndBrand() {
 
   const cfg = defaultStudioDisplayConfig;
   assert.equal(cfg.lighting.kelvin, 4000);
-  assert.equal(cfg.lighting.emissiveIntensity, 0.96);
+  assert.equal(cfg.lighting.emissiveIntensity, 3.25);
+  assert.equal(cfg.optics.absorptionCoeff, 1.62);
+  assert.equal(cfg.optics.toneMappingExposure, 1.04);
+  assert.equal(cfg.optics.scatterWarmth, 0.42);
+  assert.equal(cfg.optics.ambientLift, 0.01);
+  assert.equal(cfg.optics.backlightHex, '#FFF1D8');
+  assert.equal(cfg.optics.filamentHex, '#EBE8E3');
+  assert.equal(cfg.cylinder.rearWallThicknessMm, 2.4);
   assert.equal(cfg.dimensions.cylinder.diameterMm, 90);
   assert.equal(cfg.dimensions.cylinder.heightMm, 140);
   assert.equal(cfg.dimensions.plaque.portrait.widthMm, 108);
   assert.equal(cfg.dimensions.plaque.portrait.heightMm, 144);
   assert.equal(cfg.dimensions.plaque.landscape.widthMm, 144);
   assert.equal(cfg.dimensions.plaque.landscape.heightMm, 108);
+  assert.equal(cfg.flatFrame.hasProtrudingFeet, false);
+  assert.equal(cfg.flatFrame.bezelWidthMm, 13);
+  assert.equal(cfg.flatFrame.plateOverlapMm, 2);
+  assert.equal(cfg.flatFrame.depthMm, 30);
+  assert.equal(cfg.flatFrame.frontRecessDepthMm, 1);
+  assert.equal(cfg.flatFrame.rearPanelDepthMm, 6.5);
+  assert.equal(cfg.flatFrame.outerCornerRadiusMm, 2);
+  assert.equal(cfg.flatFrame.frontOuterChamferMm, 1);
+  assert.equal(cfg.flatFrame.innerLipBevelMm, 0.5);
+  assert.equal(cfg.flatFrame.frameColorHex, '#22252B');
+  assert.equal(cfg.flatFrame.frameRoughness, 0.54);
+  assert.equal(cfg.flatFrame.frameMetalness, 0.06);
+  assert.equal(cfg.flatFrame.frameEmissiveIntensity, 0);
+  assert.equal(cfg.flatFrame.rearPanelColorHex, '#1A1C21');
   assert.equal(cfg.wrapLimits.lamp1.minDeg, 55);
   assert.equal(cfg.wrapLimits.lamp1.maxDeg, 300);
   assert.equal(cfg.wrapLimits.lamp2.minDeg, 50);
@@ -258,16 +282,17 @@ function testStudioConfigAndBrand() {
 
   // Verify Phase 2/3 remote config merge guard (nested & flat) + restore default
   mergeStudioDisplayConfig({
-    lighting: { emissiveIntensity: 1.1 },
-    dimensions: { plaque: { steppedFrameRatios: { outerBorder: 0.1, innerStep: 0.04 } } },
+    lighting: { emissiveIntensity: 3.5 },
+    flatFrame: { bezelWidthMm: 15, depthMm: 34, frameColorHex: '#1e2127' },
   });
-  assert.equal(getStudioDisplayConfig().lighting.emissiveIntensity, 1.1);
-  assert.equal(getStudioDisplayConfig().dimensions.plaque.steppedFrameRatios.outerBorder, 0.1);
-  assert.equal(getStudioDisplayConfig().dimensions.plaque.steppedFrameRatios.innerStep, 0.04);
+  assert.equal(getStudioDisplayConfig().lighting.emissiveIntensity, 3.5);
+  assert.equal(getStudioDisplayConfig().flatFrame.bezelWidthMm, 15);
+  assert.equal(getStudioDisplayConfig().flatFrame.depthMm, 34);
+  assert.equal(getStudioDisplayConfig().flatFrame.frameColorHex, '#1E2127');
 
   mergeStudioDisplayConfig({ lighting: { emissiveIntensity: 99 }, frameBorderRatio: 0.9 }); // rejected out-of-range
-  assert.equal(getStudioDisplayConfig().lighting.emissiveIntensity, 0.96);
-  assert.equal(getStudioDisplayConfig().dimensions.plaque.steppedFrameRatios.outerBorder, 0.088);
+  assert.equal(getStudioDisplayConfig().lighting.emissiveIntensity, 3.25);
+  assert.equal(getStudioDisplayConfig().flatFrame.bezelWidthMm, 13);
   mergeStudioDisplayConfig(null);
 
   assert.deepEqual(
@@ -313,7 +338,7 @@ async function testLiveDisplayConfigHydration() {
   assert.equal(hydrated.updated, true);
   assert.equal(callbackCount, 1);
   assert.equal(getStudioDisplayConfig().lighting.emissiveIntensity, 1.05);
-  assert.equal(getStudioDisplayConfig().dimensions.plaque.steppedFrameRatios.outerBorder, 0.11);
+  approxEqual(getStudioDisplayConfig().dimensions.plaque.steppedFrameRatios.outerBorder, 0.11, 0.001);
 
   // Permission-denied / offline error is swallowed silently
   const failed = await hydrateStudioDisplayConfig(null, {
@@ -340,7 +365,7 @@ async function testLiveDisplayConfigHydration() {
   mergeStudioDisplayConfig(null);
 }
 
-function assertMonotonicValidLut(lutResult, label) {
+function assertMonotonicValidLut(lutResult, label, { allowFlat = false } = {}) {
   assert.equal(lutResult.r.length, 256, `${label}: LUT_R must have 256 entries`);
   assert.equal(lutResult.g.length, 256, `${label}: LUT_G must have 256 entries`);
   assert.equal(lutResult.b.length, 256, `${label}: LUT_B must have 256 entries`);
@@ -368,10 +393,12 @@ function assertMonotonicValidLut(lutResult, label) {
     assert.equal(lutResult.rgb[i * 3 + 1], lutResult.g[i]);
     assert.equal(lutResult.rgb[i * 3 + 2], lutResult.b[i]);
   }
-  assert.ok(
-    lutResult.r[255] > lutResult.r[0],
-    `${label}: expected bright end (${lutResult.r[255]}) > dark end (${lutResult.r[0]})`
-  );
+  if (!allowFlat) {
+    assert.ok(
+      lutResult.r[255] > lutResult.r[0],
+      `${label}: expected bright end (${lutResult.r[255]}) > dark end (${lutResult.r[0]})`
+    );
+  }
   for (const c of lutResult.rearWallRgb) {
     assert.ok(Number.isFinite(c) && !Number.isNaN(c) && c >= 0 && c <= 255);
   }
@@ -399,8 +426,33 @@ async function testBeerLambertOpticalLutAndCalibrationSync() {
   assert.equal(LUT_B[255], defLut.b[255]);
   assert.equal(get4000KLut(defCfg)[128 * 3], defLut.r[128]);
 
-  // 4000K warm-neutral highlight tint check (R >= G >= B)
+  // 4000K warm-neutral highlight tint check (R >= G >= B) & exact Pane 02 dynamic range parity
   assert.ok(defLut.r[255] >= defLut.g[255] && defLut.g[255] >= defLut.b[255]);
+  approxEqual(defLut.tMax, 0.27362, 1e-4, 'RAW T(0.8 mm) at k=1.62');
+  approxEqual(defLut.tMin, 0.005606, 1e-4, 'RAW T(3.2 mm) at k=1.62');
+  approxEqual(defLut.contrastRatio, 48.8, 0.15, '48.8:1 Beer-Lambert optical contrast ratio');
+  // Highlights must stay luminous cream without clipping to flat 255 white; midtones keep warm tonal depth
+  assert.ok(defLut.r[255] >= 210 && defLut.r[255] <= 240, `Highlight R should not clip flat white: ${defLut.r[255]}`);
+  assert.ok(defLut.r[128] >= 88 && defLut.r[128] <= 125, `Midtone R should stay sculpted: ${defLut.r[128]}`);
+  assert.ok(defLut.r[0] >= 18 && defLut.r[0] <= 40, `Shadow R should keep velvety floor: ${defLut.r[0]}`);
+  // ACESFilmic helper & linear radiance sanity check
+  const peakLin = computeBeerLambertLinear(0.8, defCfg.optics);
+  approxEqual(peakLin[0], 0.895, 0.01, 'Peak highlight linear R');
+  const peakAces = applyACESFilmic(peakLin[0], peakLin[1], peakLin[2], 1.04);
+  assert.ok(peakAces[0] > 0.65 && peakAces[0] < 0.85);
+  const cavityRgb = computeCavityGlowRgb(defCfg);
+  assert.ok(cavityRgb[0] > defLut.r[0] && cavityRgb[0] < defLut.r[255]);
+  // Bambu Ivory Matte preset (k=1.88, backlightIntensity=1.06, scatterWarmth=0.62)
+  const ivoryCfg = resolveStudioDisplayConfig({
+    optics: {
+      absorptionCoeff: 1.88,
+      backlightIntensity: 1.06,
+      scatterWarmth: 0.62,
+      filamentHex: '#EBE3D4',
+    },
+  });
+  approxEqual(ivoryCfg.optics.emissiveIntensity, 3.445, 1e-3, 'Ivory emissiveGain = 3.25 * 1.06');
+  assertMonotonicValidLut(rebuildOpticalLut(ivoryCfg), 'Bambu Ivory Matte preset');
   // Thinner lithophane transmits strictly more light than thicker lithophane
   const thinRgb = computeBeerLambertRgb(0.8, defCfg.optics);
   const midRgb = computeBeerLambertRgb(2.0, defCfg.optics);
@@ -425,12 +477,13 @@ async function testBeerLambertOpticalLutAndCalibrationSync() {
     `Expected low-k midtone (${lowKLut.r[128]}) > high-k midtone (${highKLut.r[128]})`
   );
 
-  // Degenerate zero absorption fallback stays non-NaN and monotonic
+  // Degenerate zero absorption fallback stays non-NaN and monotonic (flat transmittance T=1)
   const zeroK = rebuildOpticalLut({
     ...defCfg,
     optics: { ...defCfg.optics, absorptionCoeff: 0 },
   });
-  assertMonotonicValidLut(zeroK, 'zero absorptionCoeff guard');
+  assertMonotonicValidLut(zeroK, 'zero absorptionCoeff guard', { allowFlat: true });
+  assert.equal(zeroK.r[0], zeroK.r[255]);
 
   // 3. Custom 256-entry toneCurveLut (smooth S-curve + normalized 0..1 LUT + brightnessOffset)
   const sCurve255 = Array.from({ length: 256 }, (_, i) => {
@@ -548,9 +601,10 @@ async function testBeerLambertOpticalLutAndCalibrationSync() {
   assert.equal(malformed.cylinder.baseRoughness, defCfg.cylinder.baseRoughness);
   assert.equal(malformed.flatFrame.portraitWidthMm, defCfg.flatFrame.portraitWidthMm);
   assert.equal(malformed.flatFrame.depthMm, defCfg.flatFrame.depthMm);
+  assert.equal(malformed.flatFrame.bezelWidthMm, defCfg.flatFrame.bezelWidthMm);
   assert.equal(malformed.flatFrame.outerBorderRatio, defCfg.flatFrame.outerBorderRatio);
   assert.equal(malformed.flatFrame.frameColorHex, defCfg.flatFrame.frameColorHex);
-  assert.equal(malformed.flatFrame.footColorHex, defCfg.flatFrame.footColorHex);
+  assert.equal(malformed.flatFrame.rearPanelColorHex, defCfg.flatFrame.rearPanelColorHex);
 
   // LUT with 256 entries containing a single NaN or out-of-range value falls back cleanly
   const badLut = Array.from({ length: 256 }, (_, i) => i);
@@ -573,13 +627,12 @@ async function testBeerLambertOpticalLutAndCalibrationSync() {
   assert.equal(invertedThick.optics.minThicknessMm, defCfg.optics.minThicknessMm);
   assert.equal(invertedThick.optics.maxThicknessMm, defCfg.optics.maxThicknessMm);
 
-  // Partial update preserves untouched defaults & derives flatFrame border/step colors cleanly
+  // Partial update preserves untouched defaults & derives dark lightbox rear panel color cleanly
   const partialFrame = resolveStudioDisplayConfig({
     publishedAt: { seconds: 1796581800, nanoseconds: 0 },
     flatFrame: {
-      borderWidthMm: 12,
-      frameColorHex: '#efe2ce',
-      footColorHex: '#1c1917',
+      bezelWidthMm: 12,
+      frameColorHex: '#2a2e36',
     },
     cylinder: {
       diameterMm: 100,
@@ -588,10 +641,11 @@ async function testBeerLambertOpticalLutAndCalibrationSync() {
     },
   });
   assert.ok(partialFrame.publishedAt.startsWith('2026-'));
-  approxEqual(partialFrame.flatFrame.outerBorderRatio, 12 / 108, 1e-4, 'borderWidthMm -> ratio');
-  assert.equal(partialFrame.flatFrame.frameColorHex, '#EFE2CE');
-  assert.notEqual(partialFrame.flatFrame.frameStepColorHex, defCfg.flatFrame.frameStepColorHex);
-  assert.equal(partialFrame.flatFrame.footColorHex, '#1C1917');
+  assert.equal(partialFrame.flatFrame.bezelWidthMm, 12);
+  approxEqual(partialFrame.flatFrame.outerBorderRatio, 12 / 108, 1e-4, 'bezelWidthMm -> ratio');
+  assert.equal(partialFrame.flatFrame.frameColorHex, '#2A2E36');
+  assert.notEqual(partialFrame.flatFrame.rearPanelColorHex, defCfg.flatFrame.rearPanelColorHex);
+  assert.equal(partialFrame.flatFrame.hasProtrudingFeet, false);
   assert.equal(partialFrame.dimensions.cylinder.diameterMm, 100);
   assert.equal(partialFrame.dimensions.cylinder.baseDiameterMm, 109);
   assert.equal(partialFrame.cylinder.baseColorHex, '#181512');
@@ -647,7 +701,7 @@ async function testBeerLambertOpticalLutAndCalibrationSync() {
   mergeStudioDisplayConfig(null);
   assert.equal(getStudioDisplaySyncMeta().source, 'default');
   assert.equal(formatCalibrationStatusLabel(), 'Calibration: Local Defaults');
-  assert.equal(formatCalibrationReadout(), '0.8–3.2 mm · Diffused rear wall (1.2 mm)');
+  assert.equal(formatCalibrationReadout(), '0.8–3.2 mm · Diffused rear wall (2.4 mm)');
 
   const cached = loadCachedStudioDisplayConfig(memStorage);
   assert.equal(cached.loaded, true);
@@ -1235,9 +1289,14 @@ function testPreservationRulesAndHostingSafety() {
   }
   assert.ok(existsSync(join(ROOT_DIR, 'public', 'samples', 'README.txt')));
 
-  // Verify stage3D exposes applyStudioDisplayConfig for live hardware & LUT sync
+  // Verify stage3D exposes applyStudioDisplayConfig, uses unlit toneMapped:false lithophane materials,
+  // and builds the dark matte self-standing lightbox frame with zero protruding tabletop feet
   const stageSrc = readFileSync(join(ROOT_DIR, 'src', 'engines', 'stage3D.js'), 'utf8');
   assert.ok(stageSrc.includes('applyStudioDisplayConfig'));
+  assert.ok(stageSrc.includes('RoomEnvironment'));
+  assert.ok(stageSrc.includes('toneMapped: false'));
+  assert.equal(stageSrc.includes('frontCheek'), false, 'Protruding plaque feet must be removed');
+  assert.equal(stageSrc.includes('ivoryOuterMat'), false, 'White stepped ivory frame must be removed');
 
   // GEMINI.md concise (< 60 lines)
   const geminiSrc = readFileSync(join(ROOT_DIR, 'GEMINI.md'), 'utf8');

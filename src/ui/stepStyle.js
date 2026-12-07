@@ -41,17 +41,16 @@ function getKeepsakeSilhouetteSvg(productId, isSelected) {
     `;
   }
 
-  // frame-1: Framed Light Plaque with stepped border + matte charcoal feet
+  // frame-1: Framed Light Plaque in sleek self-standing dark charcoal lightbox frame (no feet)
+  const frameFill = isSelected ? '#22252B' : '#2E323A';
+  const frameEdge = isSelected ? '#B45309' : '#181A1F';
   return `
     <svg class="style-svg" viewBox="0 0 56 64" fill="none" aria-hidden="true">
-      <ellipse cx="28" cy="55" rx="20" ry="3.6" fill="#1F2421" fill-opacity="0.1"/>
-      <rect x="11" y="9" width="34" height="41" rx="2.8" fill="#F2E7D5" stroke="${stroke}" stroke-width="1.6"/>
-      <rect x="14.5" y="12.5" width="27" height="34" rx="1.5" fill="#FAF2E4" stroke="${stroke}" stroke-opacity="0.5" stroke-width="1"/>
-      <rect x="17" y="15" width="22" height="29" rx="1" fill="${glow}"/>
-      <path d="M18.5 38.5 24 29.5l4 4.8 3.2-3.6 6.3 7.8H18.5Z" fill="${accent}" fill-opacity="0.52"/>
-      <circle cx="32.5" cy="22" r="2.2" fill="${accent}" fill-opacity="0.72"/>
-      <rect x="16" y="49.5" width="6.5" height="4.2" rx="1.2" fill="${base}"/>
-      <rect x="33.5" y="49.5" width="6.5" height="4.2" rx="1.2" fill="${base}"/>
+      <ellipse cx="28" cy="55" rx="20" ry="3.6" fill="#1F2421" fill-opacity="0.14"/>
+      <rect x="10.5" y="9.5" width="35" height="43.5" rx="2.6" fill="${frameFill}" stroke="${frameEdge}" stroke-width="1.5"/>
+      <rect x="15.5" y="14.5" width="25" height="33.5" rx="0.8" fill="${glow}" stroke="#121418" stroke-width="1.2"/>
+      <path d="M17.2 42.5 23.2 32.5l4.2 5.2 3.4-3.8 6.8 8.6H17.2Z" fill="${accent}" fill-opacity="0.54"/>
+      <circle cx="33" cy="22.5" r="2.3" fill="${accent}" fill-opacity="0.74"/>
     </svg>
   `;
 }

@@ -12,7 +12,13 @@ const PLAQUE_PORTRAIT_H = 1024;
 const PLAQUE_LANDSCAPE_W = 1024;
 const PLAQUE_LANDSCAPE_H = 768;
 
-/** Precomputed 256-entry Beer-Lambert sRGB channels updated by `rebuildOpticalLut()`. */
+// Front-facing average studioShade & specular terms matching Lithophane Suite Pane 02
+const AVG_STUDIO_SHADE = 0.647;
+// For N=(0,0,1), V=(0,0,1), keyDir=normalize(0.55,0.76,0.72) -> H=normalize(0.464,0.641,1.608), N.H=0.896
+const FRONT_SPEC_NH_POW26 = Math.pow(0.896, 26); // ~0.0578
+const FRONT_FRESNEL = 0.035; // PLA IOR ~1.46 at normal incidence
+
+/** Precomputed 256-entry ACES-tonemapped Beer-Lambert sRGB LUT updated by `rebuildOpticalLut()`. */
 export const LUT_R = new Uint8ClampedArray(256);
 export const LUT_G = new Uint8ClampedArray(256);
 export const LUT_B = new Uint8ClampedArray(256);
@@ -35,12 +41,50 @@ function linearToSrgbByte(linear) {
 }
 
 function perceivedLumRgb(rgb) {
-  return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+  return rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114;
+}
+
+/**
+ * Exact Stephen Hill ACESFilmic tone mapping matching Three.js `ACESFilmicToneMapping`.
+ * Applies `color *= exposure / 0.6` -> `ACESInputMat` -> `RRTAndODTFit` -> `ACESOutputMat`.
+ *
+ * @param {number} r Linear R
+ * @param {number} g Linear G
+ * @param {number} b Linear B
+ * @param {number} [exposure=1.04]
+ * @returns {[number, number, number]} Tone-mapped linear RGB in `[0, 1]`
+ */
+export function applyACESFilmic(r, g, b, exposure = 1.04) {
+  const safeExp = Number.isFinite(Number(exposure)) ? Math.max(0.05, Number(exposure)) : 1.04;
+  const scale = safeExp / 0.6;
+  const cr = Math.max(0, Number.isFinite(r) ? r : 0) * scale;
+  const cg = Math.max(0, Number.isFinite(g) ? g : 0) * scale;
+  const cb = Math.max(0, Number.isFinite(b) ? b : 0) * scale;
+
+  // ACESInputMat * color (Three.js GLSL column-major matrix)
+  const ix = 0.59719 * cr + 0.35458 * cg + 0.04823 * cb;
+  const iy = 0.07600 * cr + 0.90834 * cg + 0.01566 * cb;
+  const iz = 0.02840 * cr + 0.13383 * cg + 0.83777 * cb;
+
+  // RRTAndODTFit(v)
+  const rx =
+    (ix * (ix + 0.0245786) - 0.000090537) / (ix * (0.983729 * ix + 0.4329510) + 0.238081);
+  const ry =
+    (iy * (iy + 0.0245786) - 0.000090537) / (iy * (0.983729 * iy + 0.4329510) + 0.238081);
+  const rz =
+    (iz * (iz + 0.0245786) - 0.000090537) / (iz * (0.983729 * iz + 0.4329510) + 0.238081);
+
+  // ACESOutputMat * v
+  const or = clamp(1.60475 * rx - 0.53108 * ry - 0.07367 * rz, 0, 1);
+  const og = clamp(-0.10208 * rx + 1.10813 * ry - 0.00605 * rz, 0, 1);
+  const ob = clamp(-0.00327 * rx - 0.07276 * ry + 1.07602 * rz, 0, 1);
+  return [or, og, ob];
 }
 
 function resolveOpticsParams(config) {
   const dOpt = defaultStudioDisplayConfig.optics;
   const opt = config?.optics && typeof config.optics === 'object' ? config.optics : dOpt;
+
   const minT = Number.isFinite(Number(opt.minThicknessMm))
     ? clamp(Number(opt.minThicknessMm), 0.1, 6.0)
     : dOpt.minThicknessMm;
@@ -51,22 +95,42 @@ function resolveOpticsParams(config) {
   const k = Number.isFinite(Number(opt.absorptionCoeff))
     ? clamp(Number(opt.absorptionCoeff), 0, 10.0)
     : dOpt.absorptionCoeff;
+  const invertHeightmap = Boolean(opt.invertHeightmap);
   const brightnessOffset = Number.isFinite(Number(opt.brightnessOffset))
     ? clamp(Number(opt.brightnessOffset), -0.5, 0.5)
     : dOpt.brightnessOffset;
 
-  const backRgb = hexToRgb(opt.backlightHex, [255, 241, 220]);
-  const filRgb = hexToRgb(opt.filamentHex, [245, 239, 226]);
-  const backLin = [
-    srgbByteToLinear(backRgb[0]),
-    srgbByteToLinear(backRgb[1]),
-    srgbByteToLinear(backRgb[2]),
+  const ledRgb = hexToRgb(opt.backlightHex, [255, 241, 216]);
+  // THREE.Color('#fff1d8') -> Linear RGB [1.000000, 0.880825, 0.686685]
+  const ledLin = [
+    srgbByteToLinear(ledRgb[0]),
+    srgbByteToLinear(ledRgb[1]),
+    srgbByteToLinear(ledRgb[2]),
   ];
-  const filLin = [
-    srgbByteToLinear(filRgb[0]),
-    srgbByteToLinear(filRgb[1]),
-    srgbByteToLinear(filRgb[2]),
-  ];
+
+  // uPlaAlbedo: [0.92, 0.91, 0.89] (#ebe8e3 Jade) | [0.92, 0.89, 0.83] (#ebe3d4 Ivory)
+  const filRgb = hexToRgb(opt.filamentHex, [235, 232, 227]);
+  const plaAlbedo = [filRgb[0] / 255, filRgb[1] / 255, filRgb[2] / 255];
+
+  const ledRadiance = Number.isFinite(Number(opt.ledRadiance))
+    ? clamp(Number(opt.ledRadiance), 0.5, 8.0)
+    : dOpt.ledRadiance;
+  const backlightIntensity = Number.isFinite(Number(opt.backlightIntensity))
+    ? clamp(Number(opt.backlightIntensity), 0.2, 3.0)
+    : dOpt.backlightIntensity;
+  const emissiveGain = Number.isFinite(Number(opt.emissiveIntensity))
+    ? clamp(Number(opt.emissiveIntensity), 0.2, 8.0)
+    : ledRadiance * backlightIntensity;
+
+  const scatterWarmth = Number.isFinite(Number(opt.scatterWarmth))
+    ? clamp(Number(opt.scatterWarmth), 0, 1.5)
+    : dOpt.scatterWarmth;
+  const safeAmbient = Number.isFinite(Number(opt.ambientLift))
+    ? Math.max(0, clamp(Number(opt.ambientLift), 0, 0.35))
+    : dOpt.ambientLift;
+  const toneMappingExposure = Number.isFinite(Number(opt.toneMappingExposure))
+    ? clamp(Number(opt.toneMappingExposure), 0.4, 2.2)
+    : dOpt.toneMappingExposure;
 
   const toneCurveLut =
     (Array.isArray(opt.toneCurveLut) || ArrayBuffer.isView(opt.toneCurveLut)) &&
@@ -76,57 +140,124 @@ function resolveOpticsParams(config) {
 
   const tMin = Math.exp(-k * maxT);
   const tMax = Math.exp(-k * minT);
-  const tSpan = tMax - tMin;
-  const baseShadow = clamp(tMin * 0.18, 0.006, 0.045);
 
-  return { minT, maxT, k, brightnessOffset, backRgb, filRgb, backLin, filLin, toneCurveLut, tMin, tMax, tSpan, baseShadow };
+  return {
+    minT,
+    maxT,
+    k,
+    invertHeightmap,
+    brightnessOffset,
+    ledLin,
+    plaAlbedo,
+    emissiveGain,
+    scatterWarmth,
+    safeAmbient,
+    toneMappingExposure,
+    toneCurveLut,
+    tMin,
+    tMax,
+  };
 }
 
-function evalBeerLambertRgb(thicknessMm, params) {
+function evalBeerLambertLinearInternal(thicknessMm, params, opts = {}) {
   const t = Number.isFinite(thicknessMm) ? Math.max(0, thicknessMm) : params.maxT;
-  const rawT = Math.exp(-params.k * t);
-  const normT =
-    params.tSpan > 1e-9
-      ? clamp((rawT - params.tMin) / params.tSpan, 0, 1)
-      : clamp((params.maxT - t) / (params.maxT - params.minT), 0, 1);
+  const verticalGlow = Number.isFinite(opts.verticalGlow) ? opts.verticalGlow : 1.0;
+  const sideFactor = Number.isFinite(opts.sideFactor) ? opts.sideFactor : 1.0;
+  const studioShade = Number.isFinite(opts.studioShade) ? opts.studioShade : AVG_STUDIO_SHADE;
 
-  const overAtten =
-    t > params.maxT && params.tMin > 1e-9 ? clamp(rawT / params.tMin, 0.18, 1) : 1;
-  const intensity = params.baseShadow * overAtten + normT * (1 - params.baseShadow);
+  // Step 5: RAW unnormalized Beer-Lambert transmittance (NO normalization by exp(-k * tMin))
+  const T = Math.exp(-params.k * t);
 
-  // Blend transmitted 4000K backlight & warm ivory filament cleanly from shadow -> highlight.
-  // Because filLin[c] <= 1 and backLin[c] >= 0, each channel is strictly non-decreasing in normT.
-  const highlightMix = 0.55 * normT;
-  const rLin =
-    intensity *
-    (params.filLin[0] * params.backLin[0] * (1 - highlightMix) + params.backLin[0] * highlightMix);
-  const gLin =
-    intensity *
-    (params.filLin[1] * params.backLin[1] * (1 - highlightMix) + params.backLin[1] * highlightMix);
-  const bLin =
-    intensity *
-    (params.filLin[2] * params.backLin[2] * (1 - highlightMix) + params.backLin[2] * highlightMix);
+  // Step 6: 4000K backlight radiance & subsurface warm-scatter in Linear-sRGB
+  const warmShift = clamp((t - 0.8) / 3.2, 0.0, 1.0) * params.scatterWarmth;
+  const scatterR = 1.0 - 0.18 * warmShift;
+  const scatterG = 1.0 - 0.36 * warmShift;
+  const scatterB = 1.0 - 0.52 * warmShift;
+  const transGain = T * params.emissiveGain * verticalGlow * sideFactor;
 
-  return [linearToSrgbByte(rLin), linearToSrgbByte(gLin), linearToSrgbByte(bLin)];
+  const transR = params.ledLin[0] * scatterR * transGain;
+  const transG = params.ledLin[1] * scatterG * transGain;
+  const transB = params.ledLin[2] * scatterB * transGain;
+
+  // Step 7: Front-surface studio fill & subtle dielectric PLA specular (Linear-sRGB)
+  const fillGain = params.safeAmbient * studioShade;
+  const fillR = params.plaAlbedo[0] * fillGain;
+  const fillG = params.plaAlbedo[1] * fillGain;
+  const fillB = params.plaAlbedo[2] * fillGain;
+
+  const specScale = 2.4 * (1.0 - Math.exp(-params.safeAmbient * 3.5));
+  const specTerm = (FRONT_SPEC_NH_POW26 * 0.012 + FRONT_FRESNEL * 0.009) * specScale;
+
+  return [
+    fillR + transR + 0.98 * specTerm,
+    fillG + transG + 0.98 * specTerm,
+    fillB + transB + 1.0 * specTerm,
+  ];
+}
+
+function linearToBakedSrgb(linRgb, exposure) {
+  const [tr, tg, tb] = applyACESFilmic(linRgb[0], linRgb[1], linRgb[2], exposure);
+  return [linearToSrgbByte(tr), linearToSrgbByte(tg), linearToSrgbByte(tb)];
 }
 
 /**
- * Pure Beer-Lambert optical transmittance evaluator converting physical wall thickness (mm)
- * into an 8-bit sRGB `[R, G, B]` tuple under the calibrated 4000K backlight & filament.
+ * Pure Pane 02 Beer-Lambert linear-sRGB radiance evaluator for physical thickness `thicknessMm`.
  *
  * @param {number} thicknessMm
  * @param {object} [optics]
+ * @param {{ verticalGlow?: number, sideFactor?: number, studioShade?: number }} [opts]
  * @returns {[number, number, number]}
  */
-export function computeBeerLambertRgb(thicknessMm, optics = getStudioDisplayConfig().optics) {
+export function computeBeerLambertLinear(
+  thicknessMm,
+  optics = getStudioDisplayConfig().optics,
+  opts = {}
+) {
   const params = resolveOpticsParams({ optics });
-  return evalBeerLambertRgb(thicknessMm, params);
+  return evalBeerLambertLinearInternal(thicknessMm, params, opts);
 }
 
 /**
- * Compute the unprinted cylinder rear-wall color for either:
- * - `"solid"`: darker opaque rear dead-space wall (low light transmission behind the photo)
- * - `"diffused"`: softly glowing translucent rear wall driven by `cylinder.rearWallThicknessMm`
+ * Pure Pane 02 Beer-Lambert evaluator returning CPU-baked ACESFilmic-tonemapped 8-bit sRGB `[R, G, B]`.
+ *
+ * @param {number} thicknessMm
+ * @param {object} [optics]
+ * @param {{ verticalGlow?: number, sideFactor?: number, studioShade?: number }} [opts]
+ * @returns {[number, number, number]}
+ */
+export function computeBeerLambertRgb(
+  thicknessMm,
+  optics = getStudioDisplayConfig().optics,
+  opts = {}
+) {
+  const params = resolveOpticsParams({ optics });
+  const lin = evalBeerLambertLinearInternal(thicknessMm, params, opts);
+  return linearToBakedSrgb(lin, params.toneMappingExposure);
+}
+
+/**
+ * Compute Pane 02 cylinder inner-cavity / rear-face glow RGB:
+ * `litSurfaceFill * 0.85 + uLedColor * uPlaAlbedo * (0.14 * emissiveGain)`.
+ *
+ * @param {object} [config]
+ * @returns {[number, number, number]}
+ */
+export function computeCavityGlowRgb(config = getStudioDisplayConfig()) {
+  const params = resolveOpticsParams(config);
+  const fillGain = params.safeAmbient * AVG_STUDIO_SHADE * 0.85;
+  const cavityGain = 0.14 * params.emissiveGain;
+  const lin = [
+    params.plaAlbedo[0] * (fillGain + params.ledLin[0] * cavityGain),
+    params.plaAlbedo[1] * (fillGain + params.ledLin[1] * cavityGain),
+    params.plaAlbedo[2] * (fillGain + params.ledLin[2] * cavityGain),
+  ];
+  return linearToBakedSrgb(lin, params.toneMappingExposure);
+}
+
+/**
+ * Compute the unprinted cylinder rear-wall color via the exact same Pane 02 Beer-Lambert model:
+ * - `"solid"`: `max(maxThicknessMm + 0.6, 3.8)` mm dark opaque rear dead-space wall
+ * - `"diffused"`: `cylinder.rearWallThicknessMm` (default `2.4` mm) translucent rear wall
  *
  * @param {object} [config]
  */
@@ -134,38 +265,39 @@ export function computeRearWallRgb(config = getStudioDisplayConfig()) {
   const dCyl = defaultStudioDisplayConfig.cylinder;
   const cyl = config?.cylinder && typeof config.cylinder === 'object' ? config.cylinder : dCyl;
   const mode = cyl.rearWallMode === 'solid' ? 'solid' : 'diffused';
-  const rearThicknessMm = Number.isFinite(Number(cyl.rearWallThicknessMm))
-    ? clamp(Number(cyl.rearWallThicknessMm), 0.2, 12.0)
-    : dCyl.rearWallThicknessMm;
   const params = resolveOpticsParams(config);
 
-  let rgb;
-  if (mode === 'solid') {
-    // Low-transmission opaque rear dead-space wall: strictly darker than maxThicknessMm transmittance
-    const solidIntensity = Math.min(0.015, params.baseShadow * 0.6);
-    const r = linearToSrgbByte(solidIntensity * params.filLin[0] * (0.45 + 0.55 * params.backLin[0]));
-    const g = linearToSrgbByte(solidIntensity * params.filLin[1] * (0.45 + 0.55 * params.backLin[1]));
-    const b = linearToSrgbByte(solidIntensity * params.filLin[2] * (0.45 + 0.55 * params.backLin[2]));
-    rgb = [r, g, b];
-  } else {
-    rgb = evalBeerLambertRgb(rearThicknessMm, params);
-  }
+  const diffusedMm = Number.isFinite(Number(cyl.rearWallThicknessMm))
+    ? clamp(Number(cyl.rearWallThicknessMm), 0.2, 12.0)
+    : dCyl.rearWallThicknessMm;
+  const solidDefaultMm = Math.max(params.maxT + 0.6, 3.8);
+  const solidMm = Number.isFinite(Number(cyl.solidRearWallThicknessMm))
+    ? Math.max(solidDefaultMm, clamp(Number(cyl.solidRearWallThicknessMm), 2.5, 12.0))
+    : solidDefaultMm;
+
+  const thicknessMm = mode === 'solid' ? solidMm : diffusedMm;
+  const rgb = linearToBakedSrgb(
+    evalBeerLambertLinearInternal(thicknessMm, params),
+    params.toneMappingExposure
+  );
 
   return {
     mode,
-    thicknessMm: rearThicknessMm,
+    thicknessMm,
     rgb,
-    isDark: mode === 'solid' || perceivedLumRgb(rgb) < 118,
+    isDark: mode === 'solid' || perceivedLumRgb(rgb) < 128,
   };
 }
 
 /**
- * Rebuild the dynamic 256-entry Beer-Lambert 4000K optical lookup tables (`LUT_R`, `LUT_G`, `LUT_B`)
- * directly from `config.optics` (`toneCurveLut`, `brightnessOffset`, `minThicknessMm`,
- * `maxThicknessMm`, `absorptionCoeff`, `backlightHex`, `filamentHex`) and compute rear-wall tone.
+ * Rebuild the dynamic 256-entry Pane 02 Beer-Lambert 4000K optical lookup tables (`LUT_R`, `LUT_G`,
+ * `LUT_B`) directly from `config.optics`:
+ *   Rec.601 luma `L0` -> `brightnessOffset` -> `toneCurveLut` linear interpolation ->
+ *   thickness `t = minT + h * (maxT - minT)` -> raw `T = exp(-absorptionCoeff * t)` ->
+ *   4000K LED radiance + warm scatter + front-surface fill -> Stephen Hill ACESFilmic -> sRGB.
  *
- * Returns non-aliasing `Uint8ClampedArray` copies so callers/tests can compare snapshots safely,
- * while also updating module-level `LUT_R`, `LUT_G`, `LUT_B` for zero-allocation 60fps compositing.
+ * Returns non-aliasing `Uint8ClampedArray` copies for callers/tests while updating module-level
+ * `LUT_R`, `LUT_G`, `LUT_B` for zero-allocation 60fps compositing.
  *
  * @param {object} [config]
  */
@@ -174,12 +306,28 @@ export function rebuildOpticalLut(config = getStudioDisplayConfig()) {
   const params = resolveOpticsParams(activeCfg);
 
   for (let i = 0; i < 256; i += 1) {
-    const rawTone = Number(params.toneCurveLut[i]);
-    const toneVal = Number.isFinite(rawTone) ? clamp(rawTone, 0, 255) : i;
-    const norm = clamp(toneVal / 255 + params.brightnessOffset, 0, 1);
-    // Thicker = darker, thinner = brighter
-    const thicknessMm = params.maxT - norm * (params.maxT - params.minT);
-    const [r, g, b] = evalBeerLambertRgb(thicknessMm, params);
+    // Steps 1-2: Rec.601 luma bin + brightnessOffset
+    const l0 = i / 255.0;
+    const l2 = clamp(l0 + params.brightnessOffset, 0.0, 1.0);
+
+    // Step 3: Exact 256-entry toneCurveLut interpolation
+    const fBin = l2 * 255.0;
+    const b0 = Math.floor(fBin);
+    const b1 = Math.min(255, b0 + 1);
+    const frac = fBin - b0;
+    const raw0 = Number(params.toneCurveLut[b0]);
+    const raw1 = Number(params.toneCurveLut[b1]);
+    const v0 = Number.isFinite(raw0) ? clamp(raw0, 0, 255) / 255.0 : b0 / 255.0;
+    const v1 = Number.isFinite(raw1) ? clamp(raw1, 0, 255) / 255.0 : b1 / 255.0;
+    const mappedLum = v0 * (1.0 - frac) + v1 * frac;
+
+    // Step 4: Heightmap polarity & wall thickness t (mm)
+    const h = params.invertHeightmap ? mappedLum : 1.0 - mappedLum;
+    const thicknessMm = params.minT + h * (params.maxT - params.minT);
+
+    // Steps 5-8: Raw Beer-Lambert + 4000K radiance + warm-scatter + fill -> ACESFilmic -> sRGB
+    const lin = evalBeerLambertLinearInternal(thicknessMm, params);
+    const [r, g, b] = linearToBakedSrgb(lin, params.toneMappingExposure);
 
     LUT_R[i] = r;
     LUT_G[i] = g;
@@ -192,11 +340,17 @@ export function rebuildOpticalLut(config = getStudioDisplayConfig()) {
   }
 
   const rear = computeRearWallRgb(activeCfg);
-  const highlightRgb = evalBeerLambertRgb(params.minT, params);
-  const topRimRgb = hexToRgb(
-    activeCfg.cylinder?.topRimColorHex ?? defaultStudioDisplayConfig.cylinder.topRimColorHex,
-    [255, 245, 228]
+  const highlightRgb = linearToBakedSrgb(
+    evalBeerLambertLinearInternal(params.minT, params),
+    params.toneMappingExposure
   );
+  // Cylinder rim/collar tone matches Pane 02 `sideFactor = 0.42` around `2.2 mm` wall
+  const rimThicknessMm = rear.mode === 'solid' ? rear.thicknessMm : Math.min(params.maxT, 2.0);
+  const topRimRgb = linearToBakedSrgb(
+    evalBeerLambertLinearInternal(rimThicknessMm, params, { sideFactor: 0.42 }),
+    params.toneMappingExposure
+  );
+  const cavityRgb = computeCavityGlowRgb(activeCfg);
 
   cachedConfigRef = activeCfg;
   cachedOpticsRef = activeCfg.optics;
@@ -208,8 +362,10 @@ export function rebuildOpticalLut(config = getStudioDisplayConfig()) {
     isDarkRearWall: rear.isDark,
     highlightRgb,
     topRimRgb,
+    cavityRgb,
     tMin: params.tMin,
     tMax: params.tMax,
+    contrastRatio: params.tMin > 1e-9 ? params.tMax / params.tMin : Infinity,
   };
 
   return {
@@ -236,7 +392,7 @@ function ensureOpticalLut(config) {
 
 /**
  * Return the cached 256-entry interleaved RGB lookup table (`Uint8ClampedArray(768)`)
- * driven by the active Beer-Lambert calibration.
+ * driven by the active Pane 02 Beer-Lambert 4000K calibration.
  */
 export function get4000KLut(config = getStudioDisplayConfig()) {
   ensureOpticalLut(config);
@@ -295,7 +451,7 @@ export function createLitTextureEngine() {
     const sw = Math.max(1, clamp(crop.w, 0.01, 1 - clamp(crop.x, 0, 0.99)) * nw);
     const sh = Math.max(1, clamp(crop.h, 0.01, 1 - clamp(crop.y, 0, 0.99)) * nh);
 
-    // Fill bright ivory behind any transparent PNG regions
+    // Fill bright cream behind any transparent PNG regions
     scratchCtx.fillStyle = '#ffffff';
     scratchCtx.fillRect(0, 0, w, h);
     scratchCtx.imageSmoothingEnabled = true;
@@ -306,9 +462,9 @@ export function createLitTextureEngine() {
     const data = imgData.data;
     ensureOpticalLut(config);
 
-    // Perceptual 8-bit grayscale luminance -> precomputed Beer-Lambert 4000K LUT pass
+    // Step 1: Rec.601 sRGB Luma (0.299*R + 0.587*G + 0.114*B) -> precomputed Pane 02 Beer-Lambert LUT
     for (let i = 0, len = data.length; i < len; i += 4) {
-      const lum = (data[i] * 54 + data[i + 1] * 183 + data[i + 2] * 19) >> 8;
+      const lum = Math.min(255, (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29 + 128) >> 8);
       data[i] = LUT_R[lum];
       data[i + 1] = LUT_G[lum];
       data[i + 2] = LUT_B[lum];
@@ -321,47 +477,37 @@ export function createLitTextureEngine() {
 
   function fillCylinderWallBackdrop(ctx, width, height, optical) {
     const [sr, sg, sb] = optical.rearWallRgb;
+    // Match Pane 02 verticalGlow = mix(1.04, 0.90, smoothstep(0.30, 1.0, yNorm)) (top = y 0, bottom = y height)
     const grad = ctx.createLinearGradient(0, 0, 0, height);
-    if (optical.rearWallMode === 'solid') {
-      // Realistic opaque rear dead-space wall with subtle warm internal bounce near mid-height
-      grad.addColorStop(0.0, `rgb(${Math.round(sr * 0.88)}, ${Math.round(sg * 0.88)}, ${Math.round(sb * 0.88)})`);
-      grad.addColorStop(0.32, `rgb(${sr}, ${sg}, ${sb})`);
-      grad.addColorStop(0.66, `rgb(${Math.min(255, sr + 4)}, ${Math.min(255, sg + 3)}, ${Math.min(255, sb + 2)})`);
-      grad.addColorStop(1.0, `rgb(${Math.round(sr * 0.82)}, ${Math.round(sg * 0.82)}, ${Math.round(sb * 0.82)})`);
-    } else {
-      // Softly glowing Beer-Lambert translucent rear wall
-      grad.addColorStop(0.0, `rgb(${Math.round(sr * 0.95)}, ${Math.round(sg * 0.94)}, ${Math.round(sb * 0.92)})`);
-      grad.addColorStop(0.28, `rgb(${sr}, ${sg}, ${sb})`);
-      grad.addColorStop(0.68, `rgb(${Math.min(255, sr + 4)}, ${Math.min(255, sg + 3)}, ${Math.min(255, sb + 2)})`);
-      grad.addColorStop(1.0, `rgb(${Math.round(sr * 0.9)}, ${Math.round(sg * 0.88)}, ${Math.round(sb * 0.85)})`);
-    }
+    grad.addColorStop(0.0, `rgb(${Math.round(sr * 0.92)}, ${Math.round(sg * 0.91)}, ${Math.round(sb * 0.9)})`);
+    grad.addColorStop(0.35, `rgb(${Math.round(sr * 0.97)}, ${Math.round(sg * 0.97)}, ${Math.round(sb * 0.96)})`);
+    grad.addColorStop(0.72, `rgb(${sr}, ${sg}, ${sb})`);
+    grad.addColorStop(1.0, `rgb(${Math.min(255, Math.round(sr * 1.03))}, ${Math.min(255, Math.round(sg * 1.03))}, ${Math.min(255, Math.round(sb * 1.02))})`);
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, width, height);
   }
 
   function fillPlaqueBackdrop(ctx, width, height, optical) {
     const [hr, hg, hb] = optical.highlightRgb;
-    const grad = ctx.createLinearGradient(0, 0, 0, height);
-    grad.addColorStop(0.0, `rgb(${Math.round(hr * 0.96)}, ${Math.round(hg * 0.95)}, ${Math.round(hb * 0.93)})`);
-    grad.addColorStop(0.5, `rgb(${hr}, ${hg}, ${hb})`);
-    grad.addColorStop(1.0, `rgb(${Math.round(hr * 0.93)}, ${Math.round(hg * 0.91)}, ${Math.round(hb * 0.89)})`);
-    ctx.fillStyle = grad;
+    ctx.fillStyle = `rgb(${hr}, ${hg}, ${hb})`;
     ctx.fillRect(0, 0, width, height);
   }
 
-  function applyVerticalInternalGlow(ctx, width, height, config, optical) {
-    // Gentle warm bulb falloff toward top rim & dark puck base
-    const topGrad = ctx.createLinearGradient(0, 0, 0, height * 0.14);
-    topGrad.addColorStop(0, 'rgba(54, 38, 24, 0.11)');
-    topGrad.addColorStop(1, 'rgba(54, 38, 24, 0)');
-    ctx.fillStyle = topGrad;
-    ctx.fillRect(0, 0, width, height * 0.14);
+  function applyCylinderVerticalGlowAndCollars(ctx, width, height, config, optical) {
+    // Subtle top-to-bottom internal bulb taper matching Pane 02 `mix(1.04, 0.90, smoothstep(0.30, 1.0, yNorm))`
+    const topTaper = ctx.createLinearGradient(0, 0, 0, height * 0.7);
+    topTaper.addColorStop(0, 'rgba(16, 13, 10, 0.11)');
+    topTaper.addColorStop(0.45, 'rgba(16, 13, 10, 0.04)');
+    topTaper.addColorStop(1, 'rgba(16, 13, 10, 0)');
+    ctx.fillStyle = topTaper;
+    ctx.fillRect(0, 0, width, height * 0.7);
 
-    const botGrad = ctx.createLinearGradient(0, height * 0.84, 0, height);
-    botGrad.addColorStop(0, 'rgba(48, 34, 20, 0)');
-    botGrad.addColorStop(1, 'rgba(48, 34, 20, 0.18)');
-    ctx.fillStyle = botGrad;
-    ctx.fillRect(0, height * 0.84, width, height * 0.16);
+    // Subtle puck-base seat contact shadow right at the bottom edge
+    const botSeat = ctx.createLinearGradient(0, height * 0.9, 0, height);
+    botSeat.addColorStop(0, 'rgba(12, 10, 8, 0)');
+    botSeat.addColorStop(1, 'rgba(12, 10, 8, 0.16)');
+    ctx.fillStyle = botSeat;
+    ctx.fillRect(0, height * 0.9, width, height * 0.1);
 
     const { topRatio, bottomRatio } = getCylinderCollarRatios(config);
     const [tr, tg, tb] = optical.topRimRgb;
@@ -369,29 +515,24 @@ export function createLitTextureEngine() {
 
     const topBandH = Math.round(height * topRatio);
     if (topBandH > 0) {
-      if (optical.rearWallMode === 'solid') {
-        ctx.fillStyle = `rgba(${Math.round(tr * 0.42 + rr * 0.58)}, ${Math.round(tg * 0.42 + rg * 0.58)}, ${Math.round(tb * 0.42 + rb * 0.58)}, 0.96)`;
-      } else {
-        ctx.fillStyle = `rgba(${tr}, ${tg}, ${tb}, 0.94)`;
-      }
+      ctx.fillStyle = `rgb(${tr}, ${tg}, ${tb})`;
       ctx.fillRect(0, 0, width, topBandH);
       ctx.fillStyle = optical.isDarkRearWall
-        ? 'rgba(255, 242, 218, 0.16)'
-        : 'rgba(130, 108, 84, 0.25)';
+        ? 'rgba(255, 241, 216, 0.12)'
+        : 'rgba(60, 48, 36, 0.22)';
       ctx.fillRect(0, topBandH, width, 2);
     }
 
     const botBandH = Math.round(height * bottomRatio);
     if (botBandH > 0) {
-      if (optical.rearWallMode === 'solid') {
-        ctx.fillStyle = `rgba(${Math.round(rr * 0.92)}, ${Math.round(rg * 0.9)}, ${Math.round(rb * 0.88)}, 0.98)`;
-      } else {
-        ctx.fillStyle = `rgba(${Math.round(tr * 0.94)}, ${Math.round(tg * 0.93)}, ${Math.round(tb * 0.9)}, 0.95)`;
-      }
+      ctx.fillStyle =
+        optical.rearWallMode === 'solid'
+          ? `rgb(${Math.round(rr * 0.94)}, ${Math.round(rg * 0.92)}, ${Math.round(rb * 0.9)})`
+          : `rgb(${Math.round(tr * 0.94)}, ${Math.round(tg * 0.93)}, ${Math.round(tb * 0.91)})`;
       ctx.fillRect(0, height - botBandH, width, botBandH);
       ctx.fillStyle = optical.isDarkRearWall
-        ? 'rgba(255, 242, 218, 0.14)'
-        : 'rgba(130, 108, 84, 0.25)';
+        ? 'rgba(255, 241, 216, 0.1)'
+        : 'rgba(60, 48, 36, 0.22)';
       ctx.fillRect(0, height - botBandH - 2, width, 2);
     }
   }
@@ -416,7 +557,7 @@ export function createLitTextureEngine() {
   function drawSoftPanelEdges(ctx, dx, topY, panelW, panelH, optical) {
     const [dr, dg, db] = optical.rearWallRgb;
     const fadeW = Math.min(8, panelW * 0.04);
-    const edgeAlpha = optical.isDarkRearWall ? 0.65 : 0.82;
+    const edgeAlpha = optical.isDarkRearWall ? 0.62 : 0.78;
 
     // Delicate seam transitions blending into the calibrated rear/divider wall tone
     const leftFade = ctx.createLinearGradient(dx, 0, dx + fadeW, 0);
@@ -433,7 +574,7 @@ export function createLitTextureEngine() {
 
     // Subtle hairline recessed border edge framing each panel
     ctx.strokeStyle = optical.isDarkRearWall
-      ? 'rgba(255, 240, 214, 0.22)'
+      ? 'rgba(255, 241, 216, 0.18)'
       : 'rgba(132, 110, 86, 0.22)';
     ctx.lineWidth = 2;
     ctx.strokeRect(dx + 1, topY + 1, panelW - 2, panelH - 2);
@@ -451,7 +592,7 @@ export function createLitTextureEngine() {
     panelW,
     panelH,
     slotLabel = 'Photo 2',
-    isDarkBackdrop = false
+    isDarkBackdrop = true
   ) {
     const padX = Math.max(12, panelW * 0.085);
     const padY = Math.max(24, panelH * 0.07);
@@ -465,7 +606,7 @@ export function createLitTextureEngine() {
     // Soft warm translucent recessed pill area
     ctx.beginPath();
     ctx.roundRect(rx, ry, rw, rh, cornerR);
-    ctx.fillStyle = isDarkBackdrop ? 'rgba(255, 241, 214, 0.14)' : 'rgba(217, 119, 6, 0.075)';
+    ctx.fillStyle = isDarkBackdrop ? 'rgba(255, 241, 216, 0.13)' : 'rgba(217, 119, 6, 0.075)';
     ctx.fill();
 
     // Glowing warm dashed border
@@ -490,7 +631,7 @@ export function createLitTextureEngine() {
     const halo = ctx.createRadialGradient(cx, cy - 30, badgeR * 0.4, cx, cy - 30, badgeR * 2.2);
     halo.addColorStop(
       0,
-      isDarkBackdrop ? 'rgba(255, 242, 212, 0.36)' : 'rgba(255, 250, 238, 0.95)'
+      isDarkBackdrop ? 'rgba(255, 242, 212, 0.34)' : 'rgba(255, 250, 238, 0.95)'
     );
     halo.addColorStop(1, 'rgba(255, 250, 238, 0)');
     ctx.fillStyle = halo;
@@ -605,12 +746,15 @@ export function createLitTextureEngine() {
       }
     }
 
-    applyVerticalInternalGlow(cylCtx, CYL_TEX_WIDTH, CYL_TEX_HEIGHT, config, optical);
+    applyCylinderVerticalGlowAndCollars(cylCtx, CYL_TEX_WIDTH, CYL_TEX_HEIGHT, config, optical);
     return cylCanvas;
   }
 
   /**
    * Render the active flat backlit face texture for `frame-1` (3:4 portrait or 4:3 landscape).
+   * Applies the crisp recessed inner-bezel contact shadow along the 4 inner aperture edges
+   * so the glowing lithophane plate reads as genuinely seated inside the dark matte lightbox frame.
+   *
    * @param {object} state
    * @param {object} [configOverride]
    * @returns {HTMLCanvasElement}
@@ -636,31 +780,41 @@ export function createLitTextureEngine() {
       plaqueCtx.drawImage(scratchCanvas, 0, 0, patch.w, patch.h, 0, 0, targetW, targetH);
     }
 
-    // Subtle soft inner recessed backlight vignette where stepped ivory frame borders the photo
-    const edge = Math.round(Math.min(targetW, targetH) * 0.04);
-    const vgTop = plaqueCtx.createLinearGradient(0, 0, 0, edge);
-    vgTop.addColorStop(0, 'rgba(65, 48, 30, 0.22)');
-    vgTop.addColorStop(1, 'rgba(65, 48, 30, 0)');
-    plaqueCtx.fillStyle = vgTop;
+    // Tight dark recessed inner-bezel contact shadow + 54° perimeter bevel falloff (zero broad vignette)
+    const edge = Math.round(Math.min(targetW, targetH) * 0.032);
+
+    const topShadow = plaqueCtx.createLinearGradient(0, 0, 0, edge);
+    topShadow.addColorStop(0.0, 'rgba(12, 14, 18, 0.42)');
+    topShadow.addColorStop(0.32, 'rgba(12, 14, 18, 0.14)');
+    topShadow.addColorStop(1.0, 'rgba(12, 14, 18, 0)');
+    plaqueCtx.fillStyle = topShadow;
     plaqueCtx.fillRect(0, 0, targetW, edge);
 
-    const vgBot = plaqueCtx.createLinearGradient(0, targetH - edge, 0, targetH);
-    vgBot.addColorStop(0, 'rgba(65, 48, 30, 0)');
-    vgBot.addColorStop(1, 'rgba(65, 48, 30, 0.2)');
-    plaqueCtx.fillStyle = vgBot;
+    const botShadow = plaqueCtx.createLinearGradient(0, targetH - edge, 0, targetH);
+    botShadow.addColorStop(0.0, 'rgba(12, 14, 18, 0)');
+    botShadow.addColorStop(0.68, 'rgba(12, 14, 18, 0.1)');
+    botShadow.addColorStop(1.0, 'rgba(12, 14, 18, 0.32)');
+    plaqueCtx.fillStyle = botShadow;
     plaqueCtx.fillRect(0, targetH - edge, targetW, edge);
 
-    const vgLeft = plaqueCtx.createLinearGradient(0, 0, edge, 0);
-    vgLeft.addColorStop(0, 'rgba(65, 48, 30, 0.16)');
-    vgLeft.addColorStop(1, 'rgba(65, 48, 30, 0)');
-    plaqueCtx.fillStyle = vgLeft;
+    const leftShadow = plaqueCtx.createLinearGradient(0, 0, edge, 0);
+    leftShadow.addColorStop(0.0, 'rgba(12, 14, 18, 0.34)');
+    leftShadow.addColorStop(0.32, 'rgba(12, 14, 18, 0.1)');
+    leftShadow.addColorStop(1.0, 'rgba(12, 14, 18, 0)');
+    plaqueCtx.fillStyle = leftShadow;
     plaqueCtx.fillRect(0, 0, edge, targetH);
 
-    const vgRight = plaqueCtx.createLinearGradient(targetW - edge, 0, targetW, 0);
-    vgRight.addColorStop(0, 'rgba(65, 48, 30, 0)');
-    vgRight.addColorStop(1, 'rgba(65, 48, 30, 0.16)');
-    plaqueCtx.fillStyle = vgRight;
+    const rightShadow = plaqueCtx.createLinearGradient(targetW - edge, 0, targetW, 0);
+    rightShadow.addColorStop(0.0, 'rgba(12, 14, 18, 0)');
+    rightShadow.addColorStop(0.68, 'rgba(12, 14, 18, 0.1)');
+    rightShadow.addColorStop(1.0, 'rgba(12, 14, 18, 0.34)');
+    plaqueCtx.fillStyle = rightShadow;
     plaqueCtx.fillRect(targetW - edge, 0, edge, targetH);
+
+    // Crisp 2px hairline bezel seat contact border
+    plaqueCtx.strokeStyle = 'rgba(10, 12, 16, 0.5)';
+    plaqueCtx.lineWidth = 3;
+    plaqueCtx.strokeRect(1.5, 1.5, targetW - 3, targetH - 3);
 
     return plaqueCanvas;
   }

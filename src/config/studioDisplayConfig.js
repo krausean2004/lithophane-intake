@@ -1,8 +1,8 @@
 import { doc, getDoc } from 'firebase/firestore/lite';
 
 /**
- * Centralized physical dimensions, Beer-Lambert 4000K optical calibration, frame/base hardware
- * settings, cylinder wrap limits, and clarity guard thresholds.
+ * Centralized physical dimensions, exact Pane 02 Beer-Lambert 4000K optical calibration,
+ * dark matte self-standing lightbox & cylinder hardware settings, wrap limits, and clarity guard.
  *
  * Syncs non-blockingly with public-read Firestore doc `studio_display_config/active`
  * (`schemaVersion: "1.0"`) published by Lithophane Suite, backed by synchronous
@@ -26,22 +26,34 @@ export const defaultStudioDisplayConfig = Object.freeze({
     warmthToneCode: '4000K',
     minThicknessMm: 0.8,
     maxThicknessMm: 3.2,
-    absorptionCoeff: 0.85,
+    absorptionCoeff: 1.62, // Bambu Jade White default (Ivory Matte: 1.88 /mm)
+    invertHeightmap: false,
     brightnessOffset: 0,
-    backlightHex: '#FFF1DC',
-    filamentHex: '#F5EFE2',
-    toneCurveLut: DEFAULT_TONE_CURVE_LUT,
-    toneMappingExposure: 1.02,
+    backlightHex: '#FFF1D8', // 4000K Neutral LED -> linear [1.000000, 0.880825, 0.686685]
+    filamentHex: '#EBE8E3', // Bambu Jade White PLA albedo [0.92, 0.91, 0.89]
+    ledRadiance: 3.25,
+    backlightIntensity: 1.0,
     emissiveHex: '#FFFFFF',
-    emissiveIntensity: 0.96,
-    internalLightHex: '#FFF1DC',
-    internalLightIntensity: 2.4,
-    ambientLightHex: '#EADFCE',
-    ambientLightIntensity: 0.42,
-    keyLightHex: '#FFF6E9',
-    keyLightIntensity: 0.65,
-    rimLightHex: '#D9E0EB',
-    rimLightIntensity: 0.34,
+    emissiveIntensity: 3.25, // = ledRadiance * backlightIntensity
+    scatterWarmth: 0.42, // Jade: 0.42, Ivory: 0.62
+    ambientLift: 0.01, // Front-surface studio fill floor (~0.006 lin)
+    toneCurveLut: DEFAULT_TONE_CURVE_LUT,
+    toneMappingExposure: 1.04,
+    internalLightHex: '#FFF1D8',
+    internalLightIntensity: 2.6, // Cylinder internal PointLight (2.6 * backlightIntensity)
+    flatCavityLightIntensity: 1.85, // Flat cavity PointLight (1.85 * backlightIntensity)
+    hemiSkyHex: '#F8FAFC',
+    hemiGroundHex: '#181B22',
+    hemiLightIntensity: 0.36,
+    ambientLightHex: '#F8FAFC',
+    ambientLightIntensity: 0.36,
+    keyLightHex: '#FFF7ED',
+    keyLightIntensity: 1.25,
+    rimLightHex: '#9BD8FF',
+    rimLightIntensity: 0.52,
+    undersideFillHex: '#FFDFC4',
+    undersideFillIntensity: 0.58,
+    envIntensity: 0.42,
   }),
 
   cylinder: Object.freeze({
@@ -51,87 +63,89 @@ export const defaultStudioDisplayConfig = Object.freeze({
     topRimHeightMm: 3.6,
     bottomSkirtMm: 2.5,
     rearWallMode: 'diffused',
-    rearWallThicknessMm: 1.2,
+    rearWallThicknessMm: 2.4, // Pane 02 diffused rear wall default (solid = max(maxT + 0.6, 3.8))
+    solidRearWallThicknessMm: 3.8,
     baseDiameterMm: 99,
     baseHeightMm: 18,
     baseBevelMm: 2.2,
-    baseColorHex: '#221F1C',
-    baseRoughness: 0.76,
-    topRimColorHex: '#FFF5E4',
-    topRimEmissiveHex: '#FFEFD6',
-    topRimEmissiveIntensity: 0.78,
+    baseColorHex: '#22252B',
+    baseRoughness: 0.62,
+    topRimColorHex: '#EBE8E3',
+    topRimEmissiveHex: '#FFF1D8',
+    topRimEmissiveIntensity: 0.32,
     cordColorHex: '#171513',
   }),
 
   flatFrame: Object.freeze({
+    style: 'lightbox',
+    hasProtrudingFeet: false,
     portraitWidthMm: 108,
     portraitHeightMm: 144,
     landscapeWidthMm: 144,
     landscapeHeightMm: 108,
-    depthMm: 11.5,
-    borderWidthMm: 9.5,
-    innerStepWidthMm: 3.9,
-    outerBorderRatio: 0.088,
-    innerStepRatio: 0.036,
-    outerDepthRatio: 1.0,
-    midStepDepthRatio: 0.68,
-    faceRecessOffset: 0.34,
-    backingGlowMargin: 0.015,
-    frameColorHex: '#F4EAD9',
-    frameStepColorHex: '#F7EFE0',
-    frameBackColorHex: '#E9DEC9',
-    frameRoughness: 0.48,
-    frameEmissiveHex: '#FFEED3',
-    frameEmissiveIntensity: 0.28,
-    footColorHex: '#2A2623',
-    footRoughness: 0.78,
-    footWidthMm: 16,
-    footHeightMm: 11,
-    footDepthMm: 36,
-    footInsetRatio: 0.24,
+    bezelWidthMm: 13.0, // Uniform 13.0 mm bezel -> Portrait 130x166 mm, Landscape 166x130 mm
+    plateOverlapMm: 2.0, // 2.0 mm per side -> Portrait aperture 104x140 mm, Landscape 140x104 mm
+    depthMm: 30.0, // Self-standing 30.0 mm closed lightbox housing resting flat on y = 0
+    frontRecessDepthMm: 1.0,
+    rearPanelDepthMm: 6.5,
+    outerCornerRadiusMm: 2.0,
+    frontOuterChamferMm: 1.0,
+    innerLipBevelMm: 0.5,
+    borderWidthMm: 13.0,
+    outerBorderRatio: Number((13.0 / 108).toFixed(4)),
+    frameColorHex: '#22252B',
+    frameRoughness: 0.54,
+    frameMetalness: 0.06,
+    frameEmissiveHex: '#000000',
+    frameEmissiveIntensity: 0,
+    frameEnvMapIntensity: 0.72,
+    rearPanelColorHex: '#1A1C21',
+    frameBackColorHex: '#1A1C21',
+    rearPanelRoughness: 0.6,
+    rearPanelMetalness: 0.05,
+    rearPanelEnvMapIntensity: 0.6,
     cordColorHex: '#171513',
   }),
 
   lighting: Object.freeze({
     kelvin: 4000,
     warmthToneCode: '4000K',
-    toneMappingExposure: 1.02,
+    toneMappingExposure: 1.04,
     emissiveColor: 0xffffff,
-    emissiveIntensity: 0.96,
-    internalLightColor: 0xfff1dc,
-    internalLightIntensity: 2.4,
-    ambientLightColor: 0xeadfce,
-    ambientLightIntensity: 0.42,
-    keyLightColor: 0xfff6e9,
-    keyLightIntensity: 0.65,
-    rimLightColor: 0xd9e0eb,
-    rimLightIntensity: 0.34,
+    emissiveIntensity: 3.25,
+    internalLightColor: 0xfff1d8,
+    internalLightIntensity: 2.6,
+    ambientLightColor: 0xf8fafc,
+    ambientLightIntensity: 0.36,
+    keyLightColor: 0xfff7ed,
+    keyLightIntensity: 1.25,
+    rimLightColor: 0x9bd8ff,
+    rimLightIntensity: 0.52,
     tableSpillColor: 0xffdfb8,
     tableSpillOpacity: 0.34,
-    topRimColor: 0xfff5e4,
-    topRimEmissive: 0xffefd6,
-    topRimEmissiveIntensity: 0.78,
-    baseColor: 0x221f1c,
-    baseRoughness: 0.76,
+    topRimColor: 0xebe8e3,
+    topRimEmissive: 0xfff1d8,
+    topRimEmissiveIntensity: 0.32,
+    baseColor: 0x22252b,
+    baseRoughness: 0.62,
     cordColor: 0x171513,
-    frameIvoryColor: 0xf4ead9,
-    frameIvoryRoughness: 0.48,
-    frameIvoryEmissive: 0xffeed3,
-    frameIvoryEmissiveIntensity: 0.28,
-    plaqueFootColor: 0x2a2623,
-    // Plain unprinted backlit shell tone (warm-neutral 4000K ivory glow)
-    shellGlowRgb: Object.freeze([249, 238, 219]),
-    dividerGlowRgb: Object.freeze([253, 246, 232]),
+    frameColor: 0x22252b,
+    frameRoughness: 0.54,
+    frameEmissive: 0x000000,
+    frameEmissiveIntensity: 0,
+    rearPanelColor: 0x1a1c21,
     // Legacy reference stops retained for backwards compatibility
+    shellGlowRgb: Object.freeze([224, 219, 211]),
+    dividerGlowRgb: Object.freeze([80, 74, 64]),
     toneCurveStops: Object.freeze([
-      Object.freeze([0.0, 26, 20, 16]),
-      Object.freeze([0.14, 58, 46, 36]),
-      Object.freeze([0.3, 106, 87, 68]),
-      Object.freeze([0.5, 166, 143, 117]),
-      Object.freeze([0.68, 214, 193, 166]),
-      Object.freeze([0.84, 243, 229, 207]),
-      Object.freeze([0.95, 253, 246, 233]),
-      Object.freeze([1.0, 255, 252, 245]),
+      Object.freeze([0.0, 26, 23, 19]),
+      Object.freeze([0.14, 42, 38, 32]),
+      Object.freeze([0.3, 68, 62, 52]),
+      Object.freeze([0.5, 105, 96, 81]),
+      Object.freeze([0.68, 146, 136, 118]),
+      Object.freeze([0.84, 186, 178, 162]),
+      Object.freeze([0.95, 213, 207, 197]),
+      Object.freeze([1.0, 224, 219, 211]),
     ]),
   }),
 
@@ -153,21 +167,22 @@ export const defaultStudioDisplayConfig = Object.freeze({
     plaque: Object.freeze({
       portrait: Object.freeze({ widthMm: 108, heightMm: 144, aspectRatio: 3 / 4 }),
       landscape: Object.freeze({ widthMm: 144, heightMm: 108, aspectRatio: 4 / 3 }),
-      depthMm: 11.5,
-      // Integrated stepped ivory gallery border ratios relative to shortest printed face edge
+      depthMm: 30.0,
+      bezelWidthMm: 13.0,
+      plateOverlapMm: 2.0,
+      frontRecessDepthMm: 1.0,
+      rearPanelDepthMm: 6.5,
+      outerCornerRadiusMm: 2.0,
+      frontOuterChamferMm: 1.0,
+      innerLipBevelMm: 0.5,
+      // Retained for backwards compatibility with legacy border-ratio consumers
       steppedFrameRatios: Object.freeze({
-        outerBorder: 0.088,
-        innerStep: 0.036,
+        outerBorder: Number((13.0 / 108).toFixed(4)),
+        innerStep: 0.0046,
         outerDepth: 1.0,
-        midStepDepth: 0.68,
-        faceRecessOffset: 0.34,
-        backingGlowMargin: 0.015,
-      }),
-      foot: Object.freeze({
-        widthMm: 16,
-        heightMm: 11,
-        depthMm: 36,
-        insetRatio: 0.24,
+        midStepDepth: 0.22,
+        faceRecessOffset: 0.06,
+        backingGlowMargin: 0,
       }),
     }),
   }),
@@ -221,18 +236,18 @@ export const defaultStudioDisplayConfig = Object.freeze({
       targetY: 0.06,
     }),
     plaquePortrait: Object.freeze({
-      radius: 4.1,
+      radius: 4.15,
       minRadius: 2.55,
       maxRadius: 6.2,
-      defaultThetaDeg: -10,
+      defaultThetaDeg: -14,
       defaultPhiDeg: 84,
       targetY: 0.04,
     }),
     plaqueLandscape: Object.freeze({
-      radius: 4.25,
+      radius: 4.3,
       minRadius: 2.6,
       maxRadius: 6.4,
-      defaultThetaDeg: -10,
+      defaultThetaDeg: -14,
       defaultPhiDeg: 84,
       targetY: 0.02,
     }),
@@ -469,7 +484,7 @@ export function resolveStudioDisplayConfig(remoteDoc) {
       ? remoteDoc.dimensions.plaque
       : {};
 
-  // ---- 1. Optics (locked 4000K + Beer-Lambert parameters + lighting intensities) ----
+  // ---- 1. Optics (Pane 02 exact 4000K Beer-Lambert + scene lighting) ----
   let minThicknessMm = pickFiniteNumber([rOpt.minThicknessMm], 0.2, 3.5, dOpt.minThicknessMm);
   let maxThicknessMm = pickFiniteNumber([rOpt.maxThicknessMm], 0.6, 8.0, dOpt.maxThicknessMm);
   if (minThicknessMm >= maxThicknessMm - 0.1) {
@@ -478,11 +493,11 @@ export function resolveStudioDisplayConfig(remoteDoc) {
   }
 
   const backlightHex = pickHexColor(
-    [rOpt.backlightHex, rOpt.backlightColorHex, rOpt.backlightColor],
+    [rOpt.backlightHex, rOpt.ledColorHex, rOpt.backlightColorHex, rOpt.backlightColor],
     dOpt.backlightHex
   );
   const filamentHex = pickHexColor(
-    [rOpt.filamentHex, rOpt.filamentColorHex, rOpt.filamentColor],
+    [rOpt.filamentHex, rOpt.plaAlbedoHex, rOpt.filamentColorHex, rOpt.filamentColor],
     dOpt.filamentHex
   );
   const internalLightHex = pickHexColor(
@@ -493,11 +508,32 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     [rOpt.emissiveHex, rOpt.emissiveColor, rLight.emissiveColor],
     dOpt.emissiveHex
   );
-  const emissiveIntensity = pickFiniteNumber(
+
+  const ledRadiance = pickFiniteNumber([rOpt.ledRadiance, rOpt.uLedRadiance], 0.5, 8.0, dOpt.ledRadiance);
+  const backlightIntensity = pickFiniteNumber(
+    [rOpt.backlightIntensity, rOpt.backlightMult],
+    0.2,
+    3.0,
+    dOpt.backlightIntensity
+  );
+  const derivedEmissiveGain = Number((ledRadiance * backlightIntensity).toFixed(4));
+  const explicitEmissive = pickFiniteNumber(
     [rOpt.emissiveIntensity, rLight.emissiveIntensity, remoteDoc.emissiveIntensity],
     0.2,
-    2.2,
-    dOpt.emissiveIntensity
+    8.0,
+    null
+  );
+  const emissiveIntensity = explicitEmissive !== null ? explicitEmissive : derivedEmissiveGain;
+
+  const hemiLightIntensity = pickFiniteNumber(
+    [rOpt.hemiLightIntensity, rOpt.ambientLightIntensity, rLight.ambientLightIntensity],
+    0,
+    3.0,
+    dOpt.hemiLightIntensity
+  );
+  const hemiSkyHex = pickHexColor(
+    [rOpt.hemiSkyHex, rOpt.ambientLightHex, rOpt.ambientLightColor, rLight.ambientLightColor],
+    dOpt.hemiSkyHex
   );
 
   const nextOptics = Object.freeze({
@@ -511,9 +547,16 @@ export function resolveStudioDisplayConfig(remoteDoc) {
       6.0,
       dOpt.absorptionCoeff
     ),
+    invertHeightmap: typeof rOpt.invertHeightmap === 'boolean' ? rOpt.invertHeightmap : dOpt.invertHeightmap,
     brightnessOffset: pickFiniteNumber([rOpt.brightnessOffset], -0.5, 0.5, dOpt.brightnessOffset),
     backlightHex,
     filamentHex,
+    ledRadiance,
+    backlightIntensity,
+    emissiveHex,
+    emissiveIntensity,
+    scatterWarmth: pickFiniteNumber([rOpt.scatterWarmth], 0, 1.5, dOpt.scatterWarmth),
+    ambientLift: pickFiniteNumber([rOpt.ambientLift], 0, 0.35, dOpt.ambientLift),
     toneCurveLut: sanitizeToneCurveLut(rOpt.toneCurveLut ?? remoteDoc.toneCurveLut, dOpt.toneCurveLut),
     toneMappingExposure: pickFiniteNumber(
       [rOpt.toneMappingExposure, rOpt.exposure, rLight.toneMappingExposure],
@@ -521,25 +564,24 @@ export function resolveStudioDisplayConfig(remoteDoc) {
       2.2,
       dOpt.toneMappingExposure
     ),
-    emissiveHex,
-    emissiveIntensity,
     internalLightHex,
     internalLightIntensity: pickFiniteNumber(
       [rOpt.internalLightIntensity, rLight.internalLightIntensity],
       0,
       8.0,
-      dOpt.internalLightIntensity
+      Number((dOpt.internalLightIntensity * backlightIntensity).toFixed(4))
     ),
-    ambientLightHex: pickHexColor(
-      [rOpt.ambientLightHex, rOpt.ambientLightColor, rLight.ambientLightColor],
-      dOpt.ambientLightHex
-    ),
-    ambientLightIntensity: pickFiniteNumber(
-      [rOpt.ambientLightIntensity, rLight.ambientLightIntensity],
+    flatCavityLightIntensity: pickFiniteNumber(
+      [rOpt.flatCavityLightIntensity],
       0,
-      3.0,
-      dOpt.ambientLightIntensity
+      8.0,
+      Number((dOpt.flatCavityLightIntensity * backlightIntensity).toFixed(4))
     ),
+    hemiSkyHex,
+    hemiGroundHex: pickHexColor([rOpt.hemiGroundHex], dOpt.hemiGroundHex),
+    hemiLightIntensity,
+    ambientLightHex: hemiSkyHex,
+    ambientLightIntensity: hemiLightIntensity,
     keyLightHex: pickHexColor(
       [rOpt.keyLightHex, rOpt.keyLightColor, rLight.keyLightColor],
       dOpt.keyLightHex
@@ -559,6 +601,19 @@ export function resolveStudioDisplayConfig(remoteDoc) {
       0,
       3.0,
       dOpt.rimLightIntensity
+    ),
+    undersideFillHex: pickHexColor([rOpt.undersideFillHex], dOpt.undersideFillHex),
+    undersideFillIntensity: pickFiniteNumber(
+      [rOpt.undersideFillIntensity],
+      0,
+      3.0,
+      dOpt.undersideFillIntensity
+    ),
+    envIntensity: pickFiniteNumber(
+      [rOpt.envIntensity, rOpt.environmentIntensity],
+      0,
+      2.0,
+      dOpt.envIntensity
     ),
   });
 
@@ -591,6 +646,13 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     0.4,
     8.0,
     dCyl.rearWallThicknessMm
+  );
+  const defaultSolidRearMm = Math.max(maxThicknessMm + 0.6, 3.8);
+  const solidRearWallThicknessMm = pickFiniteNumber(
+    [rCyl.solidRearWallThicknessMm],
+    2.5,
+    10.0,
+    defaultSolidRearMm
   );
   const fallbackBaseDiameterMm =
     cylDiameterMm === dCyl.diameterMm ? dCyl.baseDiameterMm : cylDiameterMm + 9;
@@ -633,6 +695,7 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     bottomSkirtMm,
     rearWallMode,
     rearWallThicknessMm,
+    solidRearWallThicknessMm,
     baseDiameterMm,
     baseHeightMm,
     baseBevelMm,
@@ -644,7 +707,7 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     cordColorHex: cylCordHex,
   });
 
-  // ---- 3. Framed Light Plaque geometry, stepped border, ivory finish & tabletop feet ----
+  // ---- 3. Dark Matte Self-Standing Lightbox Frame (Spec B — no protruding feet) ----
   const portraitWidthMm = pickFiniteNumber(
     [rFrm.portraitWidthMm, rFrm.portrait?.widthMm, rDimPlaque.portrait?.widthMm],
     50,
@@ -674,9 +737,9 @@ export function resolveStudioDisplayConfig(remoteDoc) {
       : dFrm.landscapeHeightMm
   );
   const plaqueDepthMm = pickFiniteNumber(
-    [rFrm.depthMm, rFrm.frameDepthMm, rFrm.borderDepthMm, rDimPlaque.depthMm],
-    4,
-    40,
+    [rFrm.depthMm, rFrm.housingDepthMm, rFrm.frameDepthMm, rFrm.borderDepthMm, rDimPlaque.depthMm],
+    10,
+    60,
     dFrm.depthMm
   );
 
@@ -684,143 +747,147 @@ export function resolveStudioDisplayConfig(remoteDoc) {
   const remoteRatios =
     rFrm.steppedFrameRatios ?? rDimPlaque.steppedFrameRatios ?? remoteDoc.steppedFrameRatios ?? {};
 
-  const mmOuterBorder = pickFiniteNumber([rFrm.borderWidthMm, rFrm.outerBorderMm], 3, 36, null);
-  let outerBorderRatio = pickFiniteNumber(
-    [
-      rFrm.outerBorderRatio,
-      rFrm.outerBorder,
-      remoteRatios?.outerBorder,
-      remoteDoc.frameBorderRatio,
-      mmOuterBorder !== null ? mmOuterBorder / shortEdgeMm : undefined,
-    ],
+  const explicitRatio = pickFiniteNumber(
+    [rFrm.outerBorderRatio, rFrm.outerBorder, remoteRatios?.outerBorder, remoteDoc.frameBorderRatio],
     0.04,
-    0.18,
-    dFrm.outerBorderRatio
+    0.25,
+    null
   );
-
-  const mmInnerStep = pickFiniteNumber([rFrm.innerStepWidthMm, rFrm.innerStepMm], 0.8, 22, null);
-  let innerStepRatio = pickFiniteNumber(
+  const bezelWidthMm = pickFiniteNumber(
     [
-      rFrm.innerStepRatio,
-      rFrm.innerStep,
-      remoteRatios?.innerStep,
-      mmInnerStep !== null ? mmInnerStep / shortEdgeMm : undefined,
+      rFrm.bezelWidthMm,
+      rFrm.borderWidthMm,
+      rFrm.outerBorderMm,
+      explicitRatio !== null ? Number((explicitRatio * shortEdgeMm).toFixed(2)) : undefined,
     ],
-    0.01,
-    0.16,
-    dFrm.innerStepRatio
+    4,
+    32,
+    dFrm.bezelWidthMm
   );
-  if (innerStepRatio >= outerBorderRatio) {
-    innerStepRatio = Number((outerBorderRatio * 0.4).toFixed(4));
-  }
-
-  const mmMidDepth = pickFiniteNumber([rFrm.innerStepDepthMm, rFrm.midStepDepthMm], 1.5, 36, null);
-  const mmRecess = pickFiniteNumber([rFrm.faceRecessMm], 0.5, 24, null);
-  const outerDepthRatio = pickFiniteNumber(
-    [rFrm.outerDepthRatio, rFrm.outerDepth, remoteRatios?.outerDepth],
-    0.5,
-    1.5,
-    dFrm.outerDepthRatio
-  );
-  const midStepDepthRatio = pickFiniteNumber(
-    [
-      rFrm.midStepDepthRatio,
-      rFrm.midStepDepth,
-      remoteRatios?.midStepDepth,
-      mmMidDepth !== null ? mmMidDepth / plaqueDepthMm : undefined,
-    ],
-    0.3,
-    1.2,
-    dFrm.midStepDepthRatio
-  );
-  const faceRecessOffset = pickFiniteNumber(
-    [
-      rFrm.faceRecessOffset,
-      remoteRatios?.faceRecessOffset,
-      mmRecess !== null ? mmRecess / plaqueDepthMm : undefined,
-    ],
-    0.1,
-    0.7,
-    dFrm.faceRecessOffset
-  );
-  const backingGlowMargin = pickFiniteNumber(
-    [rFrm.backingGlowMargin, remoteRatios?.backingGlowMargin],
+  const outerBorderRatio = Number((bezelWidthMm / shortEdgeMm).toFixed(4));
+  const plateOverlapMm = pickFiniteNumber(
+    [rFrm.plateOverlapMm, rFrm.perimeterOverlapMm],
     0,
-    0.08,
-    dFrm.backingGlowMargin
+    6,
+    dFrm.plateOverlapMm
+  );
+  const frontRecessDepthMm = pickFiniteNumber(
+    [rFrm.frontRecessDepthMm, rFrm.recessDepthMm, rFrm.faceRecessMm],
+    0.5,
+    12,
+    dFrm.frontRecessDepthMm
+  );
+  const rearPanelDepthMm = pickFiniteNumber(
+    [rFrm.rearPanelDepthMm, rFrm.backPanelDepthMm],
+    2,
+    15,
+    dFrm.rearPanelDepthMm
+  );
+  const outerCornerRadiusMm = pickFiniteNumber(
+    [rFrm.outerCornerRadiusMm, rFrm.cornerRadiusMm],
+    0,
+    8,
+    dFrm.outerCornerRadiusMm
+  );
+  const frontOuterChamferMm = pickFiniteNumber(
+    [rFrm.frontOuterChamferMm, rFrm.outerChamferMm],
+    0,
+    4,
+    dFrm.frontOuterChamferMm
+  );
+  const innerLipBevelMm = pickFiniteNumber(
+    [rFrm.innerLipBevelMm, rFrm.innerBevelMm],
+    0,
+    3,
+    dFrm.innerLipBevelMm
   );
 
   const explicitFrameHex = pickHexColor(
-    [rFrm.frameColorHex, rFrm.ivoryColorHex, rFrm.frameIvoryHex, rFrm.colorHex, rLight.frameIvoryColor],
+    [rFrm.frameColorHex, rFrm.bezelColorHex, rFrm.housingColorHex, rFrm.colorHex, rLight.frameColor],
     null
   );
   const frameColorHex = explicitFrameHex ?? dFrm.frameColorHex;
-  const frameStepColorHex = pickHexColor(
-    [rFrm.frameStepColorHex, rFrm.stepColorHex],
-    explicitFrameHex ? shiftHexBrightness(frameColorHex, 1.24) : dFrm.frameStepColorHex
-  );
-  const frameBackColorHex = pickHexColor(
-    [rFrm.frameBackColorHex, rFrm.backColorHex],
-    explicitFrameHex ? shiftHexBrightness(frameColorHex, 0.94) : dFrm.frameBackColorHex
-  );
   const frameRoughness = pickFiniteNumber(
-    [rFrm.frameRoughness, rFrm.ivoryRoughness, rFrm.roughness, rLight.frameIvoryRoughness],
+    [rFrm.frameRoughness, rFrm.bezelRoughness, rFrm.roughness, rLight.frameRoughness],
     0.05,
     1.0,
     dFrm.frameRoughness
   );
+  const frameMetalness = pickFiniteNumber(
+    [rFrm.frameMetalness, rFrm.metalness],
+    0,
+    1.0,
+    dFrm.frameMetalness
+  );
   const frameEmissiveHex = pickHexColor(
-    [rFrm.frameEmissiveHex, rFrm.ivoryEmissiveHex, rFrm.emissiveHex, rLight.frameIvoryEmissive],
+    [rFrm.frameEmissiveHex, rFrm.emissiveHex],
     dFrm.frameEmissiveHex
   );
   const frameEmissiveIntensity = pickFiniteNumber(
-    [rFrm.frameEmissiveIntensity, rFrm.ivoryEmissiveIntensity, rLight.frameIvoryEmissiveIntensity],
+    [rFrm.frameEmissiveIntensity],
     0,
-    1.6,
+    1.0,
     dFrm.frameEmissiveIntensity
   );
-  const footColorHex = pickHexColor(
-    [rFrm.footColorHex, rFrm.standColorHex, rFrm.footColor, rLight.plaqueFootColor],
-    dFrm.footColorHex
+  const frameEnvMapIntensity = pickFiniteNumber(
+    [rFrm.frameEnvMapIntensity, rFrm.envMapIntensity],
+    0,
+    2.0,
+    dFrm.frameEnvMapIntensity
   );
-  const footRoughness = pickFiniteNumber([rFrm.footRoughness], 0.05, 1.0, dFrm.footRoughness);
-  const footWidthMm = pickFiniteNumber([rFrm.footWidthMm, rDimPlaque.foot?.widthMm], 6, 48, dFrm.footWidthMm);
-  const footHeightMm = pickFiniteNumber([rFrm.footHeightMm, rDimPlaque.foot?.heightMm], 4, 32, dFrm.footHeightMm);
-  const footDepthMm = pickFiniteNumber([rFrm.footDepthMm, rDimPlaque.foot?.depthMm], 14, 80, dFrm.footDepthMm);
-  const footInsetRatio = pickFiniteNumber(
-    [rFrm.footInsetRatio, rDimPlaque.foot?.insetRatio],
-    0.08,
-    0.42,
-    dFrm.footInsetRatio
+
+  const rearPanelColorHex = pickHexColor(
+    [rFrm.rearPanelColorHex, rFrm.backPanelColorHex, rFrm.frameBackColorHex, rFrm.backColorHex],
+    explicitFrameHex ? shiftHexBrightness(frameColorHex, 0.78) : dFrm.rearPanelColorHex
+  );
+  const rearPanelRoughness = pickFiniteNumber(
+    [rFrm.rearPanelRoughness, rFrm.backPanelRoughness],
+    0.05,
+    1.0,
+    dFrm.rearPanelRoughness
+  );
+  const rearPanelMetalness = pickFiniteNumber(
+    [rFrm.rearPanelMetalness, rFrm.backPanelMetalness],
+    0,
+    1.0,
+    dFrm.rearPanelMetalness
+  );
+  const rearPanelEnvMapIntensity = pickFiniteNumber(
+    [rFrm.rearPanelEnvMapIntensity, rFrm.backPanelEnvMapIntensity],
+    0,
+    2.0,
+    dFrm.rearPanelEnvMapIntensity
   );
   const frameCordHex = pickHexColor([rFrm.cordColorHex, rLight.cordColor], dFrm.cordColorHex);
 
   const nextFlatFrame = Object.freeze({
+    style: 'lightbox',
+    hasProtrudingFeet: false,
     portraitWidthMm,
     portraitHeightMm,
     landscapeWidthMm,
     landscapeHeightMm,
+    bezelWidthMm,
+    plateOverlapMm,
     depthMm: plaqueDepthMm,
-    borderWidthMm: Number((outerBorderRatio * shortEdgeMm).toFixed(2)),
-    innerStepWidthMm: Number((innerStepRatio * shortEdgeMm).toFixed(2)),
+    frontRecessDepthMm,
+    rearPanelDepthMm,
+    outerCornerRadiusMm,
+    frontOuterChamferMm,
+    innerLipBevelMm,
+    borderWidthMm: bezelWidthMm,
     outerBorderRatio,
-    innerStepRatio,
-    outerDepthRatio,
-    midStepDepthRatio,
-    faceRecessOffset,
-    backingGlowMargin,
     frameColorHex,
-    frameStepColorHex,
-    frameBackColorHex,
     frameRoughness,
+    frameMetalness,
     frameEmissiveHex,
     frameEmissiveIntensity,
-    footColorHex,
-    footRoughness,
-    footWidthMm,
-    footHeightMm,
-    footDepthMm,
-    footInsetRatio,
+    frameEnvMapIntensity,
+    rearPanelColorHex,
+    frameBackColorHex: rearPanelColorHex,
+    rearPanelRoughness,
+    rearPanelMetalness,
+    rearPanelEnvMapIntensity,
     cordColorHex: frameCordHex,
   });
 
@@ -847,11 +914,11 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     baseColor: hexToInt(nextCylinder.baseColorHex, dLight.baseColor),
     baseRoughness: nextCylinder.baseRoughness,
     cordColor: hexToInt(nextCylinder.cordColorHex, dLight.cordColor),
-    frameIvoryColor: hexToInt(nextFlatFrame.frameColorHex, dLight.frameIvoryColor),
-    frameIvoryRoughness: nextFlatFrame.frameRoughness,
-    frameIvoryEmissive: hexToInt(nextFlatFrame.frameEmissiveHex, dLight.frameIvoryEmissive),
-    frameIvoryEmissiveIntensity: nextFlatFrame.frameEmissiveIntensity,
-    plaqueFootColor: hexToInt(nextFlatFrame.footColorHex, dLight.plaqueFootColor),
+    frameColor: hexToInt(nextFlatFrame.frameColorHex, dLight.frameColor),
+    frameRoughness: nextFlatFrame.frameRoughness,
+    frameEmissive: hexToInt(nextFlatFrame.frameEmissiveHex, dLight.frameEmissive),
+    frameEmissiveIntensity: nextFlatFrame.frameEmissiveIntensity,
+    rearPanelColor: hexToInt(nextFlatFrame.rearPanelColorHex, dLight.rearPanelColor),
     toneCurveStops: isValidToneCurveStops(rawStops) ? rawStops : dLight.toneCurveStops,
   });
 
@@ -882,19 +949,20 @@ export function resolveStudioDisplayConfig(remoteDoc) {
         aspectRatio: nextFlatFrame.landscapeWidthMm / nextFlatFrame.landscapeHeightMm,
       }),
       depthMm: nextFlatFrame.depthMm,
+      bezelWidthMm: nextFlatFrame.bezelWidthMm,
+      plateOverlapMm: nextFlatFrame.plateOverlapMm,
+      frontRecessDepthMm: nextFlatFrame.frontRecessDepthMm,
+      rearPanelDepthMm: nextFlatFrame.rearPanelDepthMm,
+      outerCornerRadiusMm: nextFlatFrame.outerCornerRadiusMm,
+      frontOuterChamferMm: nextFlatFrame.frontOuterChamferMm,
+      innerLipBevelMm: nextFlatFrame.innerLipBevelMm,
       steppedFrameRatios: Object.freeze({
         outerBorder: nextFlatFrame.outerBorderRatio,
-        innerStep: nextFlatFrame.innerStepRatio,
-        outerDepth: nextFlatFrame.outerDepthRatio,
-        midStepDepth: nextFlatFrame.midStepDepthRatio,
-        faceRecessOffset: nextFlatFrame.faceRecessOffset,
-        backingGlowMargin: nextFlatFrame.backingGlowMargin,
-      }),
-      foot: Object.freeze({
-        widthMm: nextFlatFrame.footWidthMm,
-        heightMm: nextFlatFrame.footHeightMm,
-        depthMm: nextFlatFrame.footDepthMm,
-        insetRatio: nextFlatFrame.footInsetRatio,
+        innerStep: Number((nextFlatFrame.innerLipBevelMm / shortEdgeMm).toFixed(4)),
+        outerDepth: 1.0,
+        midStepDepth: Number((nextFlatFrame.rearPanelDepthMm / nextFlatFrame.depthMm).toFixed(4)),
+        faceRecessOffset: Number((nextFlatFrame.frontRecessDepthMm / nextFlatFrame.depthMm).toFixed(4)),
+        backingGlowMargin: 0,
       }),
     }),
   });
