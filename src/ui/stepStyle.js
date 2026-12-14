@@ -8,55 +8,19 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;');
 }
 
-function getKeepsakeSilhouetteSvg(productId, isSelected) {
-  const glow = isSelected ? '#FDE9C4' : '#F4EBDC';
-  const stroke = isSelected ? '#B45309' : '#7C746B';
-  const accent = isSelected ? '#D97706' : '#9C9286';
-  const base = '#2C2723';
+const PRODUCT_ICON_SRC = {
+  'lamp-1': '/assets/icon-lamp-1.png',
+  'lamp-2': '/assets/icon-lamp-2.png',
+  'frame-1': '/assets/icon-frame-1.png',
+};
 
-  if (productId === 'lamp-1') {
-    return `
-      <svg class="style-svg" viewBox="0 0 56 64" fill="none" aria-hidden="true">
-        <ellipse cx="28" cy="54" rx="18" ry="4" fill="#1F2421" fill-opacity="0.1"/>
-        <rect x="14" y="10" width="28" height="37" rx="4" fill="${glow}" stroke="${stroke}" stroke-width="1.6"/>
-        <ellipse cx="28" cy="10" rx="14" ry="3.2" fill="#FFF9ED" stroke="${stroke}" stroke-width="1.4"/>
-        <path d="M17.5 34.5 23.5 26l4.5 5 3.5-4 7 7.5H17.5Z" fill="${accent}" fill-opacity="0.52"/>
-        <circle cx="33.5" cy="20.5" r="2.3" fill="${accent}" fill-opacity="0.72"/>
-        <rect x="11.5" y="45.5" width="33" height="7" rx="2.8" fill="${base}"/>
-      </svg>
-    `;
-  }
-
-  if (productId === 'lamp-2') {
-    return `
-      <svg class="style-svg" viewBox="0 0 56 64" fill="none" aria-hidden="true">
-        <ellipse cx="28" cy="54" rx="18" ry="4" fill="#1F2421" fill-opacity="0.1"/>
-        <rect x="14" y="10" width="28" height="37" rx="4" fill="${glow}" stroke="${stroke}" stroke-width="1.6"/>
-        <ellipse cx="28" cy="10" rx="14" ry="3.2" fill="#FFF9ED" stroke="${stroke}" stroke-width="1.4"/>
-        <rect x="16.5" y="16" width="10" height="25" rx="1.5" fill="${accent}" fill-opacity="0.34" stroke="${stroke}" stroke-width="1"/>
-        <rect x="29.5" y="16" width="10" height="25" rx="1.5" fill="#2F7D57" fill-opacity="0.28" stroke="#2F7D57" stroke-width="1"/>
-        <line x1="28" y1="14" x2="28" y2="43" stroke="#FFF9ED" stroke-width="1.8"/>
-        <rect x="11.5" y="45.5" width="33" height="7" rx="2.8" fill="${base}"/>
-      </svg>
-    `;
-  }
-
-  // frame-1: Framed Light Plaque in sleek self-standing dark charcoal lightbox frame (no feet)
-  const frameFill = isSelected ? '#22252B' : '#2E323A';
-  const frameEdge = isSelected ? '#B45309' : '#181A1F';
-  return `
-    <svg class="style-svg" viewBox="0 0 56 64" fill="none" aria-hidden="true">
-      <ellipse cx="28" cy="55" rx="20" ry="3.6" fill="#1F2421" fill-opacity="0.14"/>
-      <rect x="10.5" y="9.5" width="35" height="43.5" rx="2.6" fill="${frameFill}" stroke="${frameEdge}" stroke-width="1.5"/>
-      <rect x="15.5" y="14.5" width="25" height="33.5" rx="0.8" fill="${glow}" stroke="#121418" stroke-width="1.2"/>
-      <path d="M17.2 42.5 23.2 32.5l4.2 5.2 3.4-3.8 6.8 8.6H17.2Z" fill="${accent}" fill-opacity="0.54"/>
-      <circle cx="33" cy="22.5" r="2.3" fill="${accent}" fill-opacity="0.74"/>
-    </svg>
-  `;
+function getKeepsakeIconHtml(productId) {
+  const src = PRODUCT_ICON_SRC[productId] || PRODUCT_ICON_SRC['lamp-1'];
+  return `<img class="style-icon-img" src="${src}" alt="" aria-hidden="true" draggable="false" />`;
 }
 
 /**
- * Step 1: Choose Your Keepsake (3 visual cards with inline SVG silhouettes).
+ * Step 1: Choose Your Keepsake (3 visual cards with illuminated hardware icons).
  * Instant live 3D update, seamlessly carrying any uploaded Photo 1 across styles.
  *
  * @param {HTMLElement | null} container
@@ -106,7 +70,7 @@ export function renderStepStyle(container, state, handlers) {
           aria-pressed="${selected ? 'true' : 'false'}"
         >
           <div class="style-option-thumb">
-            ${getKeepsakeSilhouetteSvg(item.id, selected)}
+            ${getKeepsakeIconHtml(item.id)}
           </div>
           <div class="style-option-body">
             <div class="style-option-top">
@@ -129,7 +93,7 @@ export function renderStepStyle(container, state, handlers) {
     .join('');
 
   const continueLabel =
-    state.productId === 'lamp-2' ? 'Continue to Your Photos →' : 'Continue to Your Photo →';
+    state.productId === 'lamp-2' ? 'Next: Add Your Photos →' : 'Next: Add Your Photo →';
 
   container.innerHTML = `
     <button

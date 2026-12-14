@@ -3,7 +3,16 @@ import { db as defaultDb, firebaseConfig, isFirebaseConfigured } from '../config
 import { getProductById } from '../config/productCatalog.js';
 import { getStudioDisplayConfig } from '../config/studioDisplayConfig.js';
 import {
+  getCaptionDisplayText,
+  getCaptionStripHeightMm,
+  isCaptionActive,
+  normalizeCaptionState,
+} from '../engines/captionRenderer.js';
+import {
+  clamp,
   evaluateClarityForSlot,
+  fitLockedAspectCrop,
+  getPlaqueAspectRatio,
   getSlotWrapDeg,
   normalizeAngleDeg,
   sanitizeNormalizedCrop,
@@ -24,6 +33,7 @@ export const RETRY_ERROR_MESSAGE =
 const MAX_LOCAL_RECEIPTS = 10;
 const ALLOWED_CHANNELS = ['messenger', 'email', 'sms'];
 const ALLOWED_CYL2_MODES = ['front', 'opposite', 'custom'];
+const ALLOWED_REAR_WALL_MODES = ['diffused', 'solid'];
 const ID_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
 
 function boundString(value, maxLen) {
@@ -34,7 +44,25 @@ function roundTo(value, decimals = 4) {
   const num = Number(value);
   if (!Number.isFinite(num)) return 0;
   const factor = 10 ** decimals;
-  return Math.round(num * factor) / factor;
+  const rounded = Math.round(num * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function pickInt(candidates, minValue = 0, fallback = 0) {
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') continue;
+    const n = Math.round(Number(raw));
+    if (Number.isFinite(n) && n >= minValue) return n;
+  }
+  return fallback;
+}
+
+function pickFiniteAngle(value, fallback) {
+  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
+    return fallback;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 /**
@@ -63,46 +91,64 @@ function normalizePhotoSpec(
   slotMeta = {},
   productId = 'lamp-1',
   orientation = 'portrait',
-  prepared = null
+  prepared = null,
+  displayConfig = getStudioDisplayConfig(),
+  { captionActive = false, captionToggleOn = false } = {}
 ) {
-  const naturalWidth = Math.max(0, Math.round(Number(prepared?.naturalWidth ?? slot.naturalWidth) || 0));
-  const naturalHeight = Math.max(0, Math.round(Number(prepared?.naturalHeight ?? slot.naturalHeight) || 0));
-  const preparedWidth = Math.max(0, Math.round(Number(prepared?.preparedWidth ?? naturalWidth) || 0));
-  const preparedHeight = Math.max(0, Math.round(Number(prepared?.preparedHeight ?? naturalHeight) || 0));
-  const safeCrop = sanitizeNormalizedCrop(slot.crop || { x: 0, y: 0, w: 1, h: 1 });
+  const slotIndex = Number.isInteger(index) && index >= 0 ? index : 0;
+  const naturalWidth = pickInt([prepared?.naturalWidth, slot.naturalWidth, prepared?.preparedWidth], 1, 0);
+  const naturalHeight = pickInt([prepared?.naturalHeight, slot.naturalHeight, prepared?.preparedHeight], 1, 0);
+  const preparedWidth = pickInt([prepared?.preparedWidth, naturalWidth], 1, 0);
+  const preparedHeight = pickInt([prepared?.preparedHeight, naturalHeight], 1, 0);
+  let safeCrop = sanitizeNormalizedCrop(slot.crop || { x: 0, y: 0, w: 1, h: 1 });
+  // If caption was toggled ON with blank text on a flat plaque, restore the full plaque crop ratio on submit
+  if (productId === 'frame-1' && captionToggleOn && !captionActive && naturalWidth > 0 && naturalHeight > 0) {
+    safeCrop = fitLockedAspectCrop(
+      naturalWidth,
+      naturalHeight,
+      getPlaqueAspectRatio(orientation, displayConfig, false),
+      safeCrop
+    );
+  }
+  const cropX = clamp(roundTo(safeCrop.x, 4), 0, 1);
+  const cropY = clamp(roundTo(safeCrop.y, 4), 0, 1);
   const crop = {
-    x: roundTo(safeCrop.x, 4),
-    y: roundTo(safeCrop.y, 4),
-    w: roundTo(safeCrop.w, 4),
-    h: roundTo(safeCrop.h, 4),
+    x: cropX,
+    y: cropY,
+    w: clamp(roundTo(safeCrop.w, 4), 0.0001, Math.max(0.0001, roundTo(1 - cropX, 4))),
+    h: clamp(roundTo(safeCrop.h, 4), 0.0001, Math.max(0.0001, roundTo(1 - cropY, 4))),
   };
 
   const isCylinder = productId === 'lamp-1' || productId === 'lamp-2';
   const wrapDeg = isCylinder
-    ? roundTo(getSlotWrapDeg({ naturalWidth, naturalHeight, crop }), 2)
+    ? clamp(roundTo(getSlotWrapDeg({ naturalWidth, naturalHeight, crop }, displayConfig, captionActive), 2), 0, 360)
     : null;
-  const angleDeg = isCylinder
-    ? roundTo(
-        normalizeAngleDeg(productId === 'lamp-1' ? 0 : slot.angleDeg ?? (index === 0 ? -58 : 58)),
-        2
-      )
-    : 0;
+  const defaultAngle = slotIndex === 0 ? -58 : 58;
+  const rawAngle = productId === 'lamp-1' ? 0 : pickFiniteAngle(slot.angleDeg, defaultAngle);
+  const angleDeg = isCylinder ? roundTo(normalizeAngleDeg(rawAngle), 2) : 0;
 
   const clarity = evaluateClarityForSlot({
     slot: { naturalWidth, naturalHeight, crop },
     productId,
     orientation,
+    config: displayConfig,
+    captionActive,
   });
 
   const rawFilename =
-    prepared?.filename || slot.file?.name || slot.filename || `photo-${index + 1}.jpg`;
-  const thumbnailDataUrl = String(prepared?.thumbnailDataUrl ?? slot.thumbnailDataUrl ?? '');
-  const chunkCount = Math.max(0, Math.round(Number(prepared?.chunkCount ?? slot.chunkCount) || 0));
+    prepared?.filename || slot.file?.name || slot.filename || `photo-${slotIndex + 1}.jpg`;
+  const rawThumb = prepared?.thumbnailDataUrl ?? slot.thumbnailDataUrl ?? '';
+  const thumbnailDataUrl = typeof rawThumb === 'string' ? rawThumb : '';
+  const chunkCount = pickInt(
+    [Array.isArray(prepared?.chunks) ? prepared.chunks.length : undefined, prepared?.chunkCount, slot.chunkCount],
+    0,
+    0
+  );
 
   return {
-    slotIndex: index,
-    slotLabel: boundString(slotMeta.label || `Photo ${index + 1}`, 60),
-    filename: boundString(rawFilename, 160) || `photo-${index + 1}.jpg`,
+    slotIndex,
+    slotLabel: boundString(slotMeta.label || `Photo ${slotIndex + 1}`, 60) || `Photo ${slotIndex + 1}`,
+    filename: boundString(rawFilename, 160) || `photo-${slotIndex + 1}.jpg`,
     naturalWidth,
     naturalHeight,
     preparedWidth,
@@ -148,6 +194,28 @@ export function buildSubmissionPayload(state, options = {}) {
     : 'messenger';
 
   const rawNotes = rawCustomer.notes !== undefined ? rawCustomer.notes : state?.notes;
+  const displayConfig = options.config || getStudioDisplayConfig();
+  const isCylinder = product.id === 'lamp-1' || product.id === 'lamp-2';
+  const rearWallMode = isCylinder
+    ? ALLOWED_REAR_WALL_MODES.includes(state?.rearWallChoice)
+      ? state.rearWallChoice
+      : ALLOWED_REAR_WALL_MODES.includes(state?.rearWallMode)
+        ? state.rearWallMode
+        : displayConfig.cylinder?.rearWallMode === 'solid'
+          ? 'solid'
+          : 'diffused'
+    : null;
+
+  const normCaption = normalizeCaptionState(state?.caption);
+  const captionActive = isCaptionActive(normCaption);
+  const caption = {
+    enabled: captionActive,
+    text: captionActive ? getCaptionDisplayText(normCaption) : '',
+    fontId: normCaption.fontId,
+    style: normCaption.style,
+    stripHeightMm: captionActive ? getCaptionStripHeightMm(product.id) : 0,
+  };
+
   const slots = Array.isArray(state?.slots) ? state.slots : [];
   const preparedPhotos = Array.isArray(options.preparedPhotos) ? options.preparedPhotos : [];
   const photoSpecs = product.slots.map((slotMeta, idx) =>
@@ -157,11 +225,13 @@ export function buildSubmissionPayload(state, options = {}) {
       slotMeta,
       product.id,
       orientation,
-      preparedPhotos[idx] || null
+      preparedPhotos[idx] || null,
+      displayConfig,
+      { captionActive, captionToggleOn: Boolean(state?.caption?.enabled) }
     )
   );
 
-  const warmthTone = getStudioDisplayConfig().lighting.warmthToneCode || LOCKED_WARMTH_TONE;
+  const warmthTone = displayConfig.lighting?.warmthToneCode || LOCKED_WARMTH_TONE;
 
   return {
     schemaVersion: SUBMISSION_SCHEMA_VERSION,
@@ -175,6 +245,8 @@ export function buildSubmissionPayload(state, options = {}) {
     orientationAutoDetected,
     warmthTone,
     cyl2Mode,
+    rearWallMode,
+    caption,
     notes: boundString(rawNotes, 1000),
     customer: {
       firstName: boundString(rawCustomer.firstName, 80),

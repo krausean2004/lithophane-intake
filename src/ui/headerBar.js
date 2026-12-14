@@ -22,11 +22,12 @@ export function renderHeaderBar(container) {
     <div class="header-inner">
       <div class="header-brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-            <rect x="6" y="4" width="12" height="14" rx="2.5" fill="#FDE68A" fill-opacity="0.45" stroke="#B45309" stroke-width="1.6"/>
-            <path d="M5 19.5h14" stroke="#1F2421" stroke-width="2" stroke-linecap="round"/>
-            <circle cx="12" cy="10.5" r="2.2" fill="#D97706"/>
-          </svg>
+          <img
+            class="brand-mark-img"
+            src="/assets/logo-kk.png"
+            alt=""
+            draggable="false"
+          />
         </span>
         <div class="brand-copy">
           <h1 class="brand-wordmark">${escapeHtml(brandConfig.studioName)}</h1>

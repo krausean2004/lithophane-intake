@@ -3,14 +3,70 @@ import {
   getStudioDisplayConfig,
   hexToRgb,
 } from '../config/studioDisplayConfig.js';
-import { clamp, getSlotWrapDeg, normalizeAngleDeg } from './cropPhysics.js';
+import {
+  CYL_CAPTION_HEIGHT_MM,
+  FLAT_CAPTION_HEIGHT_MM,
+  drawCaptionStrip,
+  getLamp2CaptionArc,
+  isCaptionActive,
+} from './captionRenderer.js';
+import {
+  clamp,
+  getCylinderPrintableHeightMm,
+  getSlotWrapDeg,
+  normalizeAngleDeg,
+} from './cropPhysics.js';
 
 const CYL_TEX_WIDTH = 1536;
 const CYL_TEX_HEIGHT = 768;
+const CYL_MASK_WIDTH = 512;
+const CYL_MASK_HEIGHT = 256;
+// Exterior room-light diffuse reflectance for unlit thick matte-white PLA ("solid" Photo Spotlight rear wall)
+const SOLID_PLA_ROOM_REFLECTANCE = 0.21;
 const PLAQUE_PORTRAIT_W = 768;
 const PLAQUE_PORTRAIT_H = 1024;
 const PLAQUE_LANDSCAPE_W = 1024;
 const PLAQUE_LANDSCAPE_H = 768;
+const MAX_SCRATCH_H = Math.max(CYL_TEX_HEIGHT, PLAQUE_PORTRAIT_H);
+
+let cachedRearOverrideBase = null;
+let cachedRearOverrideMode = null;
+let cachedRearOverrideCfg = null;
+
+/**
+ * Return a config view honoring the buyer's explicit cylinder `rearWallChoice`
+ * (`"diffused" | "solid"`) without mutating the calibrated `studioDisplayConfig` singleton.
+ * While `rearWallChoice` is `null` or unset, the calibrated `config.cylinder.rearWallMode` stands.
+ */
+export function resolveEffectiveCylinderConfig(config, rearWallChoice) {
+  const base = config || getStudioDisplayConfig();
+  if (rearWallChoice !== 'diffused' && rearWallChoice !== 'solid') {
+    return base;
+  }
+  const baseCyl = base.cylinder || defaultStudioDisplayConfig.cylinder;
+  const defaultDiffusedMm = defaultStudioDisplayConfig.cylinder.rearWallThicknessMm;
+  const needsDiffusedThicknessReset =
+    rearWallChoice === 'diffused' &&
+    baseCyl.rearWallMode === 'solid' &&
+    Number(baseCyl.rearWallThicknessMm) > defaultDiffusedMm;
+  if (baseCyl.rearWallMode === rearWallChoice && !needsDiffusedThicknessReset) {
+    return base;
+  }
+  if (cachedRearOverrideBase === base && cachedRearOverrideMode === rearWallChoice && cachedRearOverrideCfg) {
+    return cachedRearOverrideCfg;
+  }
+  cachedRearOverrideBase = base;
+  cachedRearOverrideMode = rearWallChoice;
+  cachedRearOverrideCfg = {
+    ...base,
+    cylinder: {
+      ...baseCyl,
+      rearWallMode: rearWallChoice,
+      ...(needsDiffusedThicknessReset ? { rearWallThicknessMm: defaultDiffusedMm } : {}),
+    },
+  };
+  return cachedRearOverrideCfg;
+}
 
 // Front-facing average studioShade & specular terms matching Lithophane Suite Pane 02
 const AVG_STUDIO_SHADE = 0.647;
@@ -255,9 +311,25 @@ export function computeCavityGlowRgb(config = getStudioDisplayConfig()) {
 }
 
 /**
- * Compute the unprinted cylinder rear-wall color via the exact same Pane 02 Beer-Lambert model:
- * - `"solid"`: `max(maxThicknessMm + 0.6, 3.8)` mm dark opaque rear dead-space wall
- * - `"diffused"`: `cylinder.rearWallThicknessMm` (default `2.4` mm) translucent rear wall
+ * Maps a physical diffused rear wall thickness into genuine translucent 4000K diffuser optical
+ * thickness (~1.05..1.30 mm) while staying strictly monotonic (thinner -> brighter) and immune
+ * to solid-mode thickness values (`3.8 mm`) published in `studio_display_config/active`.
+ */
+function resolveDiffusedOpticalThicknessMm(rawMm) {
+  const mm = clamp(rawMm, 0.4, 12.0);
+  if (mm <= 1.05) return mm;
+  if (mm <= 2.4) return 1.05 + ((mm - 1.05) / (2.4 - 1.05)) * (1.18 - 1.05);
+  return 1.18 + Math.min(1, (mm - 2.4) / 1.6) * (1.3 - 1.18);
+}
+
+/**
+ * Compute the unprinted cylinder rear-wall color via the Pane 02 Beer-Lambert model:
+ * - `"solid"`: `max(maxThicknessMm + 0.6, 3.8)` mm thick wall with near-zero internal LED
+ *   transmission PLUS exterior studio room-light reflectance off matte white PLA so it clearly
+ *   reads as unlit white filament (never black filament) while staying unmistakably unlit next
+ *   to `"diffused"`
+ * - `"diffused"`: genuine translucent diffuser optical thickness (`~1.18 mm` default) so the
+ *   entire tall printable rear wall glows warmly in luminous 4000K ivory
  *
  * @param {object} [config]
  */
@@ -267,19 +339,24 @@ export function computeRearWallRgb(config = getStudioDisplayConfig()) {
   const mode = cyl.rearWallMode === 'solid' ? 'solid' : 'diffused';
   const params = resolveOpticsParams(config);
 
-  const diffusedMm = Number.isFinite(Number(cyl.rearWallThicknessMm))
+  const rawDiffusedMm = Number.isFinite(Number(cyl.rearWallThicknessMm))
     ? clamp(Number(cyl.rearWallThicknessMm), 0.2, 12.0)
     : dCyl.rearWallThicknessMm;
+  const diffusedMm = resolveDiffusedOpticalThicknessMm(rawDiffusedMm);
   const solidDefaultMm = Math.max(params.maxT + 0.6, 3.8);
   const solidMm = Number.isFinite(Number(cyl.solidRearWallThicknessMm))
     ? Math.max(solidDefaultMm, clamp(Number(cyl.solidRearWallThicknessMm), 2.5, 12.0))
     : solidDefaultMm;
 
   const thicknessMm = mode === 'solid' ? solidMm : diffusedMm;
-  const rgb = linearToBakedSrgb(
-    evalBeerLambertLinearInternal(thicknessMm, params),
-    params.toneMappingExposure
-  );
+  const lin = evalBeerLambertLinearInternal(thicknessMm, params);
+  if (mode === 'solid') {
+    // Near-zero internal LED bleed + matte white PLA exterior room-light diffuse reflectance
+    lin[0] += params.plaAlbedo[0] * SOLID_PLA_ROOM_REFLECTANCE;
+    lin[1] += params.plaAlbedo[1] * SOLID_PLA_ROOM_REFLECTANCE * 0.985;
+    lin[2] += params.plaAlbedo[2] * SOLID_PLA_ROOM_REFLECTANCE * 0.955;
+  }
+  const rgb = linearToBakedSrgb(lin, params.toneMappingExposure);
 
   return {
     mode,
@@ -344,12 +421,20 @@ export function rebuildOpticalLut(config = getStudioDisplayConfig()) {
     evalBeerLambertLinearInternal(params.minT, params),
     params.toneMappingExposure
   );
-  // Cylinder rim/collar tone matches Pane 02 `sideFactor = 0.42` around `2.2 mm` wall
+  // Cylinder rim/collar tone matches Pane 02 `sideFactor = 0.42` around `2.0 mm` wall for diffused,
+  // or unlit matte white PLA for solid rear walls
   const rimThicknessMm = rear.mode === 'solid' ? rear.thicknessMm : Math.min(params.maxT, 2.0);
-  const topRimRgb = linearToBakedSrgb(
-    evalBeerLambertLinearInternal(rimThicknessMm, params, { sideFactor: 0.42 }),
-    params.toneMappingExposure
-  );
+  const topRimRgb =
+    rear.mode === 'solid'
+      ? [
+          Math.round(rear.rgb[0] * 0.94),
+          Math.round(rear.rgb[1] * 0.94),
+          Math.round(rear.rgb[2] * 0.93),
+        ]
+      : linearToBakedSrgb(
+          evalBeerLambertLinearInternal(rimThicknessMm, params, { sideFactor: 0.42 }),
+          params.toneMappingExposure
+        );
   const cavityRgb = computeCavityGlowRgb(activeCfg);
 
   cachedConfigRef = activeCfg;
@@ -399,14 +484,56 @@ export function get4000KLut(config = getStudioDisplayConfig()) {
   return cachedInterleavedRgb;
 }
 
-function getCylinderCollarRatios(config) {
-  const cyl = config?.cylinder ?? defaultStudioDisplayConfig.cylinder;
-  const heightMm = Math.max(1, Number(cyl.heightMm) || 140);
-  const topRimMm = Math.max(0, Number(cyl.topRimHeightMm ?? 3.6));
-  const botSkirtMm = Math.max(0, Number(cyl.bottomSkirtMm ?? 2.5));
+/**
+ * Map a signed cylinder azimuth angle (degrees) to horizontal panorama UV coordinate `u` in `[0, 1]`,
+ * matching Three.js `CylinderGeometry` rotated by `rotation.y = Math.PI` viewed from `+Z` (`+Y` up):
+ *   0°    -> u = 0.50 (Front center, world +Z)
+ *   -90°  -> u = 0.25 (Viewer's LEFT, world -X)
+ *   +90°  -> u = 0.75 (Viewer's RIGHT, world +X)
+ *   ±180° -> u = 0 / 1 (Rear dead-space seam / base cord exit, world -Z)
+ *
+ * @param {number} angleDeg
+ * @returns {number}
+ */
+export function angleDegToCylinderU(angleDeg) {
+  return (normalizeAngleDeg(angleDeg) + 180) / 360;
+}
+
+/**
+ * Compute exact unprinted top-rim, bottom-skirt, and active printable photo band fractions
+ * directly from `studioDisplayConfig.cylinder` (`2.5 / 140`, `5.03 / 140`, `132.47 / 140` default).
+ *
+ * @param {object} [config]
+ */
+export function getCylinderVerticalBandFractions(config = getStudioDisplayConfig()) {
+  const dCyl = defaultStudioDisplayConfig.cylinder;
+  const cyl = config?.cylinder && typeof config.cylinder === 'object' ? config.cylinder : dCyl;
+  const heightMm =
+    Number.isFinite(Number(cyl.heightMm)) && Number(cyl.heightMm) > 0
+      ? Number(cyl.heightMm)
+      : dCyl.heightMm;
+  const rawTop = cyl.topRimHeightMm;
+  const rawBot = cyl.bottomSkirtHeightMm ?? cyl.bottomSkirtMm ?? cyl.bottomBandMm;
+  const topRimMm = Number.isFinite(Number(rawTop)) ? Math.max(0, Number(rawTop)) : dCyl.topRimHeightMm;
+  const bottomSkirtMm = Number.isFinite(Number(rawBot))
+    ? Math.max(0, Number(rawBot))
+    : dCyl.bottomSkirtHeightMm;
+
+  let topRimFrac = topRimMm / heightMm;
+  let bottomSkirtFrac = bottomSkirtMm / heightMm;
+  if (topRimFrac + bottomSkirtFrac >= 0.95) {
+    topRimFrac = dCyl.topRimHeightMm / dCyl.heightMm;
+    bottomSkirtFrac = dCyl.bottomSkirtHeightMm / dCyl.heightMm;
+  }
+  const activeBandFrac = Math.max(0, 1 - topRimFrac - bottomSkirtFrac);
   return {
-    topRatio: topRimMm > 0 ? clamp(topRimMm / heightMm, 0.008, 0.12) : 0,
-    bottomRatio: botSkirtMm > 0 ? clamp(botSkirtMm / heightMm, 0.008, 0.12) : 0,
+    topRimFrac,
+    bottomSkirtFrac,
+    activeBandFrac,
+    canvasTopFrac: topRimFrac,
+    canvasBottomFrac: 1 - bottomSkirtFrac,
+    uvBottomFrac: bottomSkirtFrac,
+    uvTopFrac: 1 - topRimFrac,
   };
 }
 
@@ -416,48 +543,35 @@ rebuildOpticalLut(getStudioDisplayConfig());
 /**
  * Reusable offscreen compositor engine (zero per-frame canvas allocation churn during 60fps dragging).
  */
-export function createLitTextureEngine() {
-  const cylCanvas = document.createElement('canvas');
-  cylCanvas.width = CYL_TEX_WIDTH;
-  cylCanvas.height = CYL_TEX_HEIGHT;
+export function createLitTextureEngine(options = {}) {
+  const { onFontsReady, createCanvas } = options;
+  const makeCanvas = (w, h) => {
+    if (typeof createCanvas === 'function') return createCanvas(w, h);
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    return c;
+  };
+  const cylCanvas = makeCanvas(CYL_TEX_WIDTH, CYL_TEX_HEIGHT);
   const cylCtx = cylCanvas.getContext('2d', { willReadFrequently: false });
 
-  const plaqueCanvas = document.createElement('canvas');
-  plaqueCanvas.width = PLAQUE_PORTRAIT_W;
-  plaqueCanvas.height = PLAQUE_PORTRAIT_H;
+  // Companion 0..1 mask marking unlit thick matte-white PLA zones (`1` = solid rear wall/divider, `0` = backlit photo/caption/diffused)
+  const cylSolidMaskCanvas = makeCanvas(CYL_MASK_WIDTH, CYL_MASK_HEIGHT);
+  const cylSolidMaskCtx = cylSolidMaskCanvas.getContext('2d', { willReadFrequently: false });
+
+  const plaqueCanvas = makeCanvas(PLAQUE_PORTRAIT_W, PLAQUE_PORTRAIT_H);
   const plaqueCtx = plaqueCanvas.getContext('2d', { willReadFrequently: false });
 
-  // Single reused scratch canvas for per-photo LUT passes
-  const scratchCanvas = document.createElement('canvas');
-  scratchCanvas.width = CYL_TEX_WIDTH;
-  scratchCanvas.height = CYL_TEX_HEIGHT;
+  // Single reused scratch canvas for per-photo & caption LUT passes
+  const scratchCanvas = makeCanvas(CYL_TEX_WIDTH, MAX_SCRATCH_H);
   const scratchCtx = scratchCanvas.getContext('2d', { willReadFrequently: true });
 
-  function renderSlotToScratchLit(slot, targetW, targetH, config) {
-    const w = Math.max(2, Math.min(CYL_TEX_WIDTH, Math.round(targetW)));
-    const h = Math.max(2, Math.min(CYL_TEX_HEIGHT, Math.round(targetH)));
-    if (!scratchCtx || !slot?.image) return null;
+  let disposed = false;
+  let lastActiveKind = null;
+  let lastCylinderRender = null;
+  let lastPlaqueRender = null;
 
-    if (scratchCanvas.width < w) scratchCanvas.width = w;
-    if (scratchCanvas.height < h) scratchCanvas.height = h;
-
-    const img = slot.image;
-    const nw = Math.max(1, Number(slot.naturalWidth) || img.naturalWidth || img.width || 1);
-    const nh = Math.max(1, Number(slot.naturalHeight) || img.naturalHeight || img.height || 1);
-    const crop = slot.crop || { x: 0, y: 0, w: 1, h: 1 };
-
-    const sx = clamp(crop.x, 0, 1) * nw;
-    const sy = clamp(crop.y, 0, 1) * nh;
-    const sw = Math.max(1, clamp(crop.w, 0.01, 1 - clamp(crop.x, 0, 0.99)) * nw);
-    const sh = Math.max(1, clamp(crop.h, 0.01, 1 - clamp(crop.y, 0, 0.99)) * nh);
-
-    // Fill bright cream behind any transparent PNG regions
-    scratchCtx.fillStyle = '#ffffff';
-    scratchCtx.fillRect(0, 0, w, h);
-    scratchCtx.imageSmoothingEnabled = true;
-    scratchCtx.imageSmoothingQuality = 'high';
-    scratchCtx.drawImage(img, sx, sy, sw, sh, 0, 0, w, h);
-
+  function applyOpticalLutToScratch(w, h, config) {
     const imgData = scratchCtx.getImageData(0, 0, w, h);
     const data = imgData.data;
     ensureOpticalLut(config);
@@ -472,17 +586,76 @@ export function createLitTextureEngine() {
     }
 
     scratchCtx.putImageData(imgData, 0, 0);
+  }
+
+  function renderSlotToScratchLit(slot, targetW, targetH, config, captionBand = null) {
+    const w = Math.max(2, Math.min(CYL_TEX_WIDTH, Math.round(targetW)));
+    const h = Math.max(2, Math.min(MAX_SCRATCH_H, Math.round(targetH)));
+    const hasCaptionBand = Boolean(captionBand && captionBand.heightPx > 0);
+    if (!scratchCtx || (!slot?.image && !hasCaptionBand)) return null;
+
+    if (scratchCanvas.width < w) scratchCanvas.width = w;
+    if (scratchCanvas.height < h) scratchCanvas.height = h;
+
+    const captionH = hasCaptionBand ? clamp(Math.round(captionBand.heightPx), 2, Math.max(2, h - 2)) : 0;
+    const photoH = Math.max(2, h - captionH);
+
+    // Fill bright cream behind any transparent PNG regions
+    scratchCtx.fillStyle = '#ffffff';
+    scratchCtx.fillRect(0, 0, w, photoH);
+
+    if (slot?.image) {
+      const img = slot.image;
+      const nw = Math.max(1, Number(slot.naturalWidth) || img.naturalWidth || img.width || 1);
+      const nh = Math.max(1, Number(slot.naturalHeight) || img.naturalHeight || img.height || 1);
+      const crop = slot.crop || { x: 0, y: 0, w: 1, h: 1 };
+
+      const sx = clamp(crop.x, 0, 1) * nw;
+      const sy = clamp(crop.y, 0, 1) * nh;
+      const sw = Math.max(1, clamp(crop.w, 0.01, 1 - clamp(crop.x, 0, 0.99)) * nw);
+      const sh = Math.max(1, clamp(crop.h, 0.01, 1 - clamp(crop.y, 0, 0.99)) * nh);
+
+      scratchCtx.imageSmoothingEnabled = true;
+      scratchCtx.imageSmoothingQuality = 'high';
+      scratchCtx.drawImage(img, sx, sy, sw, sh, 0, 0, w, photoH);
+    }
+
+    if (captionH > 0) {
+      drawCaptionStrip(scratchCtx, { x: 0, y: photoH, w, h: h - photoH }, captionBand.caption);
+    }
+
+    applyOpticalLutToScratch(w, h, config);
+    return { w, h };
+  }
+
+  function renderCaptionStripToScratchLit(targetW, targetH, caption, config) {
+    const w = Math.max(2, Math.min(CYL_TEX_WIDTH, Math.round(targetW)));
+    const h = Math.max(2, Math.min(MAX_SCRATCH_H, Math.round(targetH)));
+    if (!scratchCtx) return null;
+
+    if (scratchCanvas.width < w) scratchCanvas.width = w;
+    if (scratchCanvas.height < h) scratchCanvas.height = h;
+
+    drawCaptionStrip(scratchCtx, { x: 0, y: 0, w, h }, caption);
+    applyOpticalLutToScratch(w, h, config);
     return { w, h };
   }
 
   function fillCylinderWallBackdrop(ctx, width, height, optical) {
     const [sr, sg, sb] = optical.rearWallRgb;
-    // Match Pane 02 verticalGlow = mix(1.04, 0.90, smoothstep(0.30, 1.0, yNorm)) (top = y 0, bottom = y height)
     const grad = ctx.createLinearGradient(0, 0, 0, height);
-    grad.addColorStop(0.0, `rgb(${Math.round(sr * 0.92)}, ${Math.round(sg * 0.91)}, ${Math.round(sb * 0.9)})`);
-    grad.addColorStop(0.35, `rgb(${Math.round(sr * 0.97)}, ${Math.round(sg * 0.97)}, ${Math.round(sb * 0.96)})`);
-    grad.addColorStop(0.72, `rgb(${sr}, ${sg}, ${sb})`);
-    grad.addColorStop(1.0, `rgb(${Math.min(255, Math.round(sr * 1.03))}, ${Math.min(255, Math.round(sg * 1.03))}, ${Math.min(255, Math.round(sb * 1.02))})`);
+    if (optical.rearWallMode === 'solid') {
+      // Soft top-lit exterior room shading on unlit thick matte white PLA (brighter gently near top, subtle contact shade near base)
+      grad.addColorStop(0.0, `rgb(${Math.min(255, Math.round(sr * 1.03))}, ${Math.min(255, Math.round(sg * 1.03))}, ${Math.min(255, Math.round(sb * 1.03))})`);
+      grad.addColorStop(0.55, `rgb(${sr}, ${sg}, ${sb})`);
+      grad.addColorStop(1.0, `rgb(${Math.round(sr * 0.91)}, ${Math.round(sg * 0.91)}, ${Math.round(sb * 0.9)})`);
+    } else {
+      // Match Pane 02 verticalGlow = mix(1.04, 0.90, smoothstep(0.30, 1.0, yNorm)) (top = y 0, bottom = y height)
+      grad.addColorStop(0.0, `rgb(${Math.round(sr * 0.92)}, ${Math.round(sg * 0.91)}, ${Math.round(sb * 0.9)})`);
+      grad.addColorStop(0.35, `rgb(${Math.round(sr * 0.97)}, ${Math.round(sg * 0.97)}, ${Math.round(sb * 0.96)})`);
+      grad.addColorStop(0.72, `rgb(${sr}, ${sg}, ${sb})`);
+      grad.addColorStop(1.0, `rgb(${Math.min(255, Math.round(sr * 1.03))}, ${Math.min(255, Math.round(sg * 1.03))}, ${Math.min(255, Math.round(sb * 1.02))})`);
+    }
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, width, height);
   }
@@ -509,31 +682,28 @@ export function createLitTextureEngine() {
     ctx.fillStyle = botSeat;
     ctx.fillRect(0, height * 0.9, width, height * 0.1);
 
-    const { topRatio, bottomRatio } = getCylinderCollarRatios(config);
+    const { topRimFrac, bottomSkirtFrac } = getCylinderVerticalBandFractions(config);
     const [tr, tg, tb] = optical.topRimRgb;
     const [rr, rg, rb] = optical.rearWallRgb;
 
-    const topBandH = Math.round(height * topRatio);
+    const topBandH = Math.round(height * topRimFrac);
     if (topBandH > 0) {
       ctx.fillStyle = `rgb(${tr}, ${tg}, ${tb})`;
       ctx.fillRect(0, 0, width, topBandH);
-      ctx.fillStyle = optical.isDarkRearWall
-        ? 'rgba(255, 241, 216, 0.12)'
-        : 'rgba(60, 48, 36, 0.22)';
-      ctx.fillRect(0, topBandH, width, 2);
+      ctx.fillStyle = 'rgba(60, 48, 36, 0.22)';
+      ctx.fillRect(0, Math.max(0, topBandH - 1), width, 1);
     }
 
-    const botBandH = Math.round(height * bottomRatio);
+    const botY = Math.round(height * (1 - bottomSkirtFrac));
+    const botBandH = Math.max(0, height - botY);
     if (botBandH > 0) {
       ctx.fillStyle =
         optical.rearWallMode === 'solid'
-          ? `rgb(${Math.round(rr * 0.94)}, ${Math.round(rg * 0.92)}, ${Math.round(rb * 0.9)})`
+          ? `rgb(${Math.round(rr * 0.94)}, ${Math.round(rg * 0.94)}, ${Math.round(rb * 0.93)})`
           : `rgb(${Math.round(tr * 0.94)}, ${Math.round(tg * 0.93)}, ${Math.round(tb * 0.91)})`;
-      ctx.fillRect(0, height - botBandH, width, botBandH);
-      ctx.fillStyle = optical.isDarkRearWall
-        ? 'rgba(255, 241, 216, 0.1)'
-        : 'rgba(60, 48, 36, 0.22)';
-      ctx.fillRect(0, height - botBandH - 2, width, 2);
+      ctx.fillRect(0, botY, width, botBandH);
+      ctx.fillStyle = 'rgba(60, 48, 36, 0.22)';
+      ctx.fillRect(0, botY, width, 1);
     }
   }
 
@@ -542,9 +712,8 @@ export function createLitTextureEngine() {
    * wrapping seamlessly across texture left/right edges when crossing ±180°.
    */
   function drawWrappedPanel(ctx, angleDeg, spanDeg, drawFn) {
-    const normAngle = normalizeAngleDeg(angleDeg);
-    const uCenter = (normAngle + 180) / 360;
-    const panelW = (clamp(spanDeg, 10, 358) / 360) * CYL_TEX_WIDTH;
+    const uCenter = angleDegToCylinderU(angleDeg);
+    const panelW = (clamp(spanDeg, 10, 360) / 360) * CYL_TEX_WIDTH;
     const xStart = uCenter * CYL_TEX_WIDTH - panelW / 2;
 
     for (const shift of [-CYL_TEX_WIDTH, 0, CYL_TEX_WIDTH]) {
@@ -574,10 +743,23 @@ export function createLitTextureEngine() {
 
     // Subtle hairline recessed border edge framing each panel
     ctx.strokeStyle = optical.isDarkRearWall
-      ? 'rgba(255, 241, 216, 0.18)'
+      ? 'rgba(62, 56, 48, 0.3)'
       : 'rgba(132, 110, 86, 0.22)';
     ctx.lineWidth = 2;
     ctx.strokeRect(dx + 1, topY + 1, panelW - 2, panelH - 2);
+  }
+
+  function clearSolidMaskRegion(dx, topY, panelW, panelH) {
+    if (!cylSolidMaskCtx) return;
+    const sx = CYL_MASK_WIDTH / CYL_TEX_WIDTH;
+    const sy = CYL_MASK_HEIGHT / CYL_TEX_HEIGHT;
+    const mx = dx * sx;
+    const my = topY * sy;
+    const mw = panelW * sx;
+    const mh = panelH * sy;
+    // Mark backlit photo/caption panel as 0 (pure calibrated Beer-Lambert texture) with crisp 1.5px edge transition
+    cylSolidMaskCtx.fillStyle = '#000000';
+    cylSolidMaskCtx.fillRect(mx + 1, my, Math.max(1, mw - 2), mh);
   }
 
   /**
@@ -603,10 +785,10 @@ export function createLitTextureEngine() {
     const cornerR = Math.min(24, rw * 0.14);
 
     ctx.save();
-    // Soft warm translucent recessed pill area
+    // Soft warm translucent recessed pill area (frosted warm-charcoal backing on matte stone-ivory solid wall for high legibility)
     ctx.beginPath();
     ctx.roundRect(rx, ry, rw, rh, cornerR);
-    ctx.fillStyle = isDarkBackdrop ? 'rgba(255, 241, 216, 0.13)' : 'rgba(217, 119, 6, 0.075)';
+    ctx.fillStyle = isDarkBackdrop ? 'rgba(38, 33, 28, 0.44)' : 'rgba(217, 119, 6, 0.075)';
     ctx.fill();
 
     // Glowing warm dashed border
@@ -688,37 +870,63 @@ export function createLitTextureEngine() {
    */
   function updateCylinderTexture(state, configOverride) {
     if (!cylCtx) return cylCanvas;
-    const config = configOverride || getStudioDisplayConfig();
-    const optical = ensureOpticalLut(config);
-    fillCylinderWallBackdrop(cylCtx, CYL_TEX_WIDTH, CYL_TEX_HEIGHT, optical);
+    const baseConfig = configOverride || getStudioDisplayConfig();
+    const config = resolveEffectiveCylinderConfig(baseConfig, state?.rearWallChoice);
+    lastActiveKind = 'cylinder';
+    lastCylinderRender = { state, config: baseConfig };
 
-    const { topRatio, bottomRatio } = getCylinderCollarRatios(config);
-    const topY = Math.round(CYL_TEX_HEIGHT * topRatio) + (topRatio > 0 ? 2 : 0);
-    const botY = Math.round(CYL_TEX_HEIGHT * (1 - bottomRatio)) - (bottomRatio > 0 ? 2 : 0);
+    const optical = ensureOpticalLut(config);
+    const isSolidRear = optical.rearWallMode === 'solid';
+    fillCylinderWallBackdrop(cylCtx, CYL_TEX_WIDTH, CYL_TEX_HEIGHT, optical);
+    if (cylSolidMaskCtx) {
+      cylSolidMaskCtx.fillStyle = isSolidRear ? '#ffffff' : '#000000';
+      cylSolidMaskCtx.fillRect(0, 0, CYL_MASK_WIDTH, CYL_MASK_HEIGHT);
+    }
+
+    const { topRimFrac, bottomSkirtFrac } = getCylinderVerticalBandFractions(config);
+    const topY = Math.round(CYL_TEX_HEIGHT * topRimFrac);
+    const botY = Math.round(CYL_TEX_HEIGHT * (1 - bottomSkirtFrac));
     const panelH = Math.max(8, botY - topY);
+
+    const showCaption = isCaptionActive(state?.caption);
+    const printableMm = getCylinderPrintableHeightMm(config);
+    const captionPxH = showCaption
+      ? Math.max(4, Math.round(panelH * clamp(CYL_CAPTION_HEIGHT_MM / printableMm, 0, 0.45)))
+      : 0;
+    const photoPxH = Math.max(4, panelH - captionPxH);
 
     if (state.productId === 'lamp-1') {
       const slot0 = state.slots[0];
-      const spanDeg = getSlotWrapDeg(slot0, config) || 140;
+      const spanDeg = getSlotWrapDeg(slot0, config, showCaption) || 140;
       const panelW = Math.max(4, Math.round((spanDeg / 360) * CYL_TEX_WIDTH));
-      const patch = renderSlotToScratchLit(slot0, panelW, panelH, config);
+      const patch = renderSlotToScratchLit(
+        slot0,
+        panelW,
+        panelH,
+        config,
+        showCaption ? { caption: state.caption, heightPx: captionPxH } : null
+      );
       if (patch) {
         drawWrappedPanel(cylCtx, 0, spanDeg, (dx, pw) => {
           cylCtx.drawImage(scratchCanvas, 0, 0, patch.w, patch.h, dx, topY, pw, panelH);
-          drawSoftPanelEdges(cylCtx, dx, topY, pw, panelH, optical);
+          if (spanDeg < 359.5) {
+            drawSoftPanelEdges(cylCtx, dx, topY, pw, panelH, optical);
+          }
+          if (isSolidRear) clearSolidMaskRegion(dx, topY, pw, panelH);
         });
       }
     } else {
       const s0 = state.slots[0];
       const s1 = state.slots[1];
+      const span0 = getSlotWrapDeg(s0, config, showCaption) || 100;
+      const span1 = getSlotWrapDeg(s1, config, showCaption) || 100;
       const showWaitingSlot2 = !s0.isSample && s1.isSample;
       const showWaitingSlot1 = s0.isSample && !s1.isSample;
 
-      for (const [idx, slot] of [
-        [0, s0],
-        [1, s1],
+      for (const [idx, slot, spanDeg] of [
+        [0, s0, span0],
+        [1, s1, span1],
       ]) {
-        const spanDeg = getSlotWrapDeg(slot, config) || 100;
         const isWaiting = (idx === 1 && showWaitingSlot2) || (idx === 0 && showWaitingSlot1);
 
         if (isWaiting) {
@@ -728,20 +936,47 @@ export function createLitTextureEngine() {
               dx,
               topY,
               pw,
-              panelH,
+              photoPxH,
               idx === 1 ? 'Photo 2' : 'Photo 1',
               optical.isDarkRearWall
             );
+            if (isSolidRear) clearSolidMaskRegion(dx, topY, pw, photoPxH);
           });
         } else {
           const panelW = Math.max(4, Math.round((spanDeg / 360) * CYL_TEX_WIDTH));
-          const patch = renderSlotToScratchLit(slot, panelW, panelH, config);
+          const patch = renderSlotToScratchLit(slot, panelW, photoPxH, config);
           if (patch) {
             drawWrappedPanel(cylCtx, slot.angleDeg, spanDeg, (dx, pw) => {
-              cylCtx.drawImage(scratchCanvas, 0, 0, patch.w, patch.h, dx, topY, pw, panelH);
-              drawSoftPanelEdges(cylCtx, dx, topY, pw, panelH, optical);
+              cylCtx.drawImage(scratchCanvas, 0, 0, patch.w, patch.h, dx, topY, pw, photoPxH);
+              drawSoftPanelEdges(cylCtx, dx, topY, pw, photoPxH, optical);
+              if (isSolidRear) clearSolidMaskRegion(dx, topY, pw, photoPxH);
             });
           }
+        }
+      }
+
+      if (showCaption) {
+        const capArc = getLamp2CaptionArc(s0, s1, state.cyl2Mode, span0, span1);
+        const capW = Math.max(4, Math.round((capArc.spanDeg / 360) * CYL_TEX_WIDTH));
+        const capPatch = renderCaptionStripToScratchLit(capW, captionPxH, state.caption, config);
+        if (capPatch) {
+          drawWrappedPanel(cylCtx, capArc.centerDeg, capArc.spanDeg, (dx, pw) => {
+            cylCtx.drawImage(
+              scratchCanvas,
+              0,
+              0,
+              capPatch.w,
+              capPatch.h,
+              dx,
+              topY + photoPxH,
+              pw,
+              captionPxH
+            );
+            if (capArc.spanDeg < 359.5) {
+              drawSoftPanelEdges(cylCtx, dx, topY + photoPxH, pw, captionPxH, optical);
+            }
+            if (isSolidRear) clearSolidMaskRegion(dx, topY + photoPxH, pw, captionPxH);
+          });
         }
       }
     }
@@ -762,6 +997,9 @@ export function createLitTextureEngine() {
   function updatePlaqueTexture(state, configOverride) {
     if (!plaqueCtx) return plaqueCanvas;
     const config = configOverride || getStudioDisplayConfig();
+    lastActiveKind = 'plaque';
+    lastPlaqueRender = { state, config };
+
     const optical = ensureOpticalLut(config);
     const isLandscape = state.orientation === 'landscape';
     const targetW = isLandscape ? PLAQUE_LANDSCAPE_W : PLAQUE_PORTRAIT_W;
@@ -775,7 +1013,20 @@ export function createLitTextureEngine() {
     const slot0 = state.slots[0];
     fillPlaqueBackdrop(plaqueCtx, targetW, targetH, optical);
 
-    const patch = renderSlotToScratchLit(slot0, targetW, targetH, config);
+    const showCaption = isCaptionActive(state?.caption);
+    const pDim = config?.dimensions?.plaque || defaultStudioDisplayConfig.dimensions.plaque;
+    const fullHeightMm = isLandscape ? pDim.landscape.heightMm : pDim.portrait.heightMm;
+    const captionPxH = showCaption
+      ? Math.max(4, Math.round(targetH * clamp(FLAT_CAPTION_HEIGHT_MM / fullHeightMm, 0, 0.45)))
+      : 0;
+
+    const patch = renderSlotToScratchLit(
+      slot0,
+      targetW,
+      targetH,
+      config,
+      showCaption ? { caption: state.caption, heightPx: captionPxH } : null
+    );
     if (patch) {
       plaqueCtx.drawImage(scratchCanvas, 0, 0, patch.w, patch.h, 0, 0, targetW, targetH);
     }
@@ -819,12 +1070,40 @@ export function createLitTextureEngine() {
     return plaqueCanvas;
   }
 
+  function handleFontsLoaded() {
+    if (disposed || !lastActiveKind) return;
+    if (lastActiveKind === 'cylinder' && lastCylinderRender) {
+      updateCylinderTexture(lastCylinderRender.state, lastCylinderRender.config);
+      if (typeof onFontsReady === 'function') onFontsReady('cylinder');
+    } else if (lastActiveKind === 'plaque' && lastPlaqueRender) {
+      updatePlaqueTexture(lastPlaqueRender.state, lastPlaqueRender.config);
+      if (typeof onFontsReady === 'function') onFontsReady('plaque');
+    }
+  }
+
+  const fontSet = typeof document !== 'undefined' ? document.fonts : null;
+  if (fontSet) {
+    if (fontSet.ready && typeof fontSet.ready.then === 'function') {
+      fontSet.ready.then(handleFontsLoaded).catch(() => {});
+    }
+    if (typeof fontSet.addEventListener === 'function') {
+      fontSet.addEventListener('loadingdone', handleFontsLoaded);
+    }
+  }
+
   return {
     cylCanvas,
+    cylSolidMaskCanvas,
     plaqueCanvas,
     rebuildOpticalLut,
     updateCylinderTexture,
     updatePlaqueTexture,
+    dispose() {
+      disposed = true;
+      if (fontSet && typeof fontSet.removeEventListener === 'function') {
+        fontSet.removeEventListener('loadingdone', handleFontsLoaded);
+      }
+    },
   };
 }
 

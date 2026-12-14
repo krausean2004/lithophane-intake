@@ -28,5 +28,5 @@ export const brandConfig = {
  */
 export function buildMessengerFollowUp(orderRef) {
   const safeRef = String(orderRef || 'KK-0000').trim() || 'KK-0000';
-  return `Hi! I just sent my photo for a preview — Ref #${safeRef}`;
+  return `Hi! Just sent my photo — Ref #${safeRef}`;
 }

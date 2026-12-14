@@ -1,6 +1,7 @@
 import './styles.css';
 import { db } from './config/firebaseConfig.js';
-import { hydrateStudioDisplayConfig } from './config/studioDisplayConfig.js';
+import { getStudioDisplayConfig, hydrateStudioDisplayConfig } from './config/studioDisplayConfig.js';
+import { getRearWallCameraAngle } from './engines/cropPhysics.js';
 import { createFallbackSampleCanvas, loadAllSamplePhotos } from './engines/samplePhotos.js';
 import { createStage3D } from './engines/stage3D.js';
 import { submitIntake } from './services/submissionService.js';
@@ -14,6 +15,8 @@ import { renderSellerQuickLinks } from './ui/sellerQuickLinks.js';
 import { renderStepFinal, updateStepFinalProgress } from './ui/stepFinal.js';
 import { createStepPhotoController } from './ui/stepPhoto.js';
 import { renderStepStyle } from './ui/stepStyle.js';
+import { clearSpotlightBanners } from './ui/spotlight.js';
+import { validateContactValue } from './utils/contactValidation.js';
 
 const headerRoot = document.getElementById('header-root');
 const stageHost = document.getElementById('stage-canvas-host');
@@ -114,10 +117,60 @@ function renderReminder(state) {
 // Mount static studio header
 renderHeaderBar(headerRoot);
 
-// Mount locked-4000K Three.js 3D stage (auto-falls back to 2D if WebGL unavailable)
-const stage3D = createStage3D(stageHost, {
-  onFirstOrbit: () => intakeStore.markSpun3D(),
+// Mount Step 2 stateful controller before stage3D so font-ready callbacks never hit TDZ
+const stepPhotoCtrl = createStepPhotoController(step2Root, {
+  onToggleStep: () => intakeStore.setActiveStep(2),
+  onRequestUpload: (slotIdx) => openFilePickerForSlot(slotIdx),
+  onResetCrop: (slotIdx) => intakeStore.resetSlotCrop(slotIdx),
+  onSetOrientation: (ori) => intakeStore.setOrientation(ori, true),
+  onSelectSlot: (slotIdx) => intakeStore.setActiveSlot(slotIdx, { swingCamera: true }),
+  onDialFocusSlot: (slotIdx) => {
+    if (intakeStore.getState().activeSlot !== slotIdx) {
+      intakeStore.setActiveSlot(slotIdx, { swingCamera: false });
+    }
+  },
+  onProceedToPhoto2: () => intakeStore.proceedToPhoto2Prompt(),
+  onSwitchToLamp1: () => intakeStore.setProduct('lamp-1', { openStep: 2 }),
+  onSetCyl2Mode: (mode) => intakeStore.setCyl2Mode(mode),
+  onSelectRearWall: (mode) => intakeStore.setRearWallChoice(mode),
+  onUpdateCaption: (patch) => intakeStore.setCaption(patch),
+  onCaptionFontLoaded: () => {
+    const s = intakeStore.getState();
+    stage3D.updateFromState(s);
+    if (s.activeStep === 2) stepPhotoCtrl.updateLiveMetrics(s);
+  },
+  onCropChange: (slotIdx, crop) => intakeStore.setSlotCrop(slotIdx, crop),
+  onSlotAngleChange: (slotIdx, deg) => intakeStore.setSlotAngle(slotIdx, deg),
+  onContinue: () => intakeStore.setActiveStep(3),
 });
+
+// Mount locked-4000K Three.js 3D stage (auto-falls back to 2D if WebGL unavailable)
+let stage3D;
+try {
+  stage3D = stageHost
+    ? createStage3D(stageHost, {
+        onFirstOrbit: () => intakeStore.markSpun3D(),
+        onFontsReady: () => {
+          const s = intakeStore.getState();
+          if (s.activeStep === 2) stepPhotoCtrl?.updateLiveMetrics(s);
+        },
+      })
+    : null;
+} catch (err) {
+  console.error('[main] Failed to initialize 3D stage:', err);
+  stage3D = null;
+}
+if (!stage3D) {
+  stage3D = {
+    isWebGL: false,
+    updateFromState() {},
+    swingCameraTo() {},
+    resetCameraForProduct() {},
+    applyStudioDisplayConfig() {},
+    refreshDisplayConfig() {},
+    dispose() {},
+  };
+}
 
 // Seed synchronous procedural sample canvases for instant zero-flash first paint
 intakeStore.setSampleAsset(0, {
@@ -133,29 +186,30 @@ intakeStore.setSampleAsset(1, {
   filename: 'sample-2.jpg',
 });
 
-// Mount Step 2 stateful controller
-const stepPhotoCtrl = createStepPhotoController(step2Root, {
-  onToggleStep: () => intakeStore.setActiveStep(2),
-  onRequestUpload: (slotIdx) => openFilePickerForSlot(slotIdx),
-  onResetCrop: (slotIdx) => intakeStore.resetSlotCrop(slotIdx),
-  onSetOrientation: (ori) => intakeStore.setOrientation(ori, true),
-  onSelectSlot: (slotIdx) => intakeStore.setActiveSlot(slotIdx, { swingCamera: true }),
-  onDialFocusSlot: (slotIdx) => {
-    if (intakeStore.getState().activeSlot !== slotIdx) {
-      intakeStore.setActiveSlot(slotIdx, { swingCamera: false });
-    }
-  },
-  onProceedToPhoto2: () => intakeStore.proceedToPhoto2Prompt(),
-  onSwitchToLamp1: () => intakeStore.setProduct('lamp-1', { openStep: 2 }),
-  onSetCyl2Mode: (mode) => intakeStore.setCyl2Mode(mode),
-  onCropChange: (slotIdx, crop) => intakeStore.setSlotCrop(slotIdx, crop),
-  onSlotAngleChange: (slotIdx, deg) => intakeStore.setSlotAngle(slotIdx, deg),
-  onContinue: () => intakeStore.setActiveStep(3),
-});
-
 async function handleSubmit() {
   const cur = intakeStore.getState();
   if (cur.submitting) return;
+
+  // Hard guard before any photo chunk upload or Firestore write begins
+  const firstName = String(cur.customer?.firstName || '').trim();
+  if (!firstName) {
+    intakeStore.setSubmitError('Please enter your first name.');
+    return;
+  }
+  const contactCheck = validateContactValue(cur.customer?.contactChannel, cur.customer?.contactValue);
+  if (!contactCheck.valid) {
+    intakeStore.setSubmitError(contactCheck.message);
+    return;
+  }
+  if (
+    firstName !== cur.customer?.firstName ||
+    contactCheck.normalized !== cur.customer?.contactValue
+  ) {
+    intakeStore.updateCustomer({
+      firstName,
+      contactValue: contactCheck.normalized,
+    });
+  }
 
   intakeStore.setSubmitting(true, 0, 'Preparing your photo...');
   try {
@@ -172,25 +226,19 @@ async function handleSubmit() {
 }
 
 function handleCalibrationUpdated(config) {
-  stage3D.applyStudioDisplayConfig(config);
-  const currentState = intakeStore.getState();
-  if (currentState.activeStep === 2) {
-    stepPhotoCtrl.updateLiveMetrics(currentState);
+  try {
+    stage3D.applyStudioDisplayConfig(config);
+    const currentState = intakeStore.getState();
+    if (currentState.activeStep === 2) {
+      stepPhotoCtrl.updateLiveMetrics(currentState);
+    }
+    renderSellerQuickLinks(sellerRoot, { onCalibrationUpdated: handleCalibrationUpdated });
+  } catch (err) {
+    console.error('[main] Calibration update failed:', err);
   }
-  renderSellerQuickLinks(sellerRoot, { onCalibrationUpdated: handleCalibrationUpdated });
 }
 
-function renderAllSteps(state) {
-  renderReminder(state);
-
-  renderStepStyle(step1Root, state, {
-    onToggleStep: () => intakeStore.setActiveStep(1),
-    onSelectProduct: (id) => intakeStore.setProduct(id),
-    onContinue: () => intakeStore.setActiveStep(2),
-  });
-
-  stepPhotoCtrl.render(state);
-
+function renderStep3(state) {
   renderStepFinal(step3Root, state, {
     onToggleStep: () => intakeStore.setActiveStep(3),
     onAdjustPhotos: () => intakeStore.setActiveStep(2),
@@ -199,8 +247,29 @@ function renderAllSteps(state) {
     onEditOrder: () => intakeStore.editSubmittedOrder(),
     onStartAnother: () => intakeStore.startAnotherKeepsake(),
   });
+}
 
-  renderSellerQuickLinks(sellerRoot, { onCalibrationUpdated: handleCalibrationUpdated });
+function renderAllSteps(state, { showTopReminder = true } = {}) {
+  if (showTopReminder) {
+    renderReminder(state);
+  } else if (reminderRoot) {
+    reminderRoot.innerHTML = '';
+  }
+
+  renderStepStyle(step1Root, state, {
+    onToggleStep: () => intakeStore.setActiveStep(1),
+    onSelectProduct: (id) => intakeStore.setProduct(id),
+    onContinue: () => intakeStore.setActiveStep(2, { spotlightMissing: true }),
+  });
+
+  stepPhotoCtrl.render(state);
+  renderStep3(state);
+
+  try {
+    renderSellerQuickLinks(sellerRoot, { onCalibrationUpdated: handleCalibrationUpdated });
+  } catch (err) {
+    console.error('[main] Seller quick-links render failed:', err);
+  }
   updateStageOverlay(state);
 }
 
@@ -270,16 +339,37 @@ intakeStore.subscribe((state, changeType, detail) => {
     return;
   }
 
+  if (changeType === 'rear-wall') {
+    stage3D.updateFromState(state);
+    clearSpotlightBanners(document.getElementById('options-scroll') || document);
+    stepPhotoCtrl.syncRearWall(state);
+    renderStep3(state);
+    renderReminder(state);
+    if (detail?.swingCamera) {
+      const { thetaDeg, phiDeg } = getRearWallCameraAngle(state, getStudioDisplayConfig());
+      stage3D.swingCameraTo(thetaDeg, phiDeg);
+    }
+    return;
+  }
+
+  if (changeType === 'caption-toggle') {
+    stage3D.updateFromState(state);
+    stepPhotoCtrl.syncCaption(state, { focusInput: Boolean(detail?.enabled) });
+    stepPhotoCtrl.updateLiveMetrics(state);
+    renderStep3(state);
+    return;
+  }
+
+  if (changeType === 'caption') {
+    stage3D.updateFromState(state);
+    stepPhotoCtrl.syncCaption(state, { focusInput: false });
+    stepPhotoCtrl.updateLiveMetrics(state);
+    return;
+  }
+
   if (changeType === 'customer') {
     if (detail?.keys?.includes('contactChannel')) {
-      renderStepFinal(step3Root, state, {
-        onToggleStep: () => intakeStore.setActiveStep(3),
-        onAdjustPhotos: () => intakeStore.setActiveStep(2),
-        onUpdateCustomer: (patch) => intakeStore.updateCustomer(patch),
-        onSubmit: handleSubmit,
-        onEditOrder: () => intakeStore.editSubmittedOrder(),
-        onStartAnother: () => intakeStore.startAnotherKeepsake(),
-      });
+      renderStep3(state);
     }
     return;
   }
@@ -289,11 +379,37 @@ intakeStore.subscribe((state, changeType, detail) => {
     return;
   }
 
-  // Structural transitions (step, product, photo, slot, placement, orientation, reminder, submitted, reset)
+  if (changeType === 'reminder') {
+    const targetKind = detail?.target || 'photo-1';
+    if (detail?.swingCamera && state.productId === 'lamp-2') {
+      stage3D.swingCameraTo(state.slots[1].angleDeg, 80);
+    }
+    if (stepPhotoCtrl.hasMountedTarget(targetKind)) {
+      if (reminderRoot) reminderRoot.innerHTML = '';
+      stepPhotoCtrl.spotlightTarget(targetKind, detail?.message || state.reminderMessage);
+    } else {
+      stage3D.updateFromState(state);
+      renderAllSteps(state, { showTopReminder: false });
+      requestAnimationFrame(() => {
+        const hit = stepPhotoCtrl.spotlightTarget(targetKind, detail?.message || state.reminderMessage);
+        if (!hit) {
+          renderReminder(state);
+          document.getElementById('options-scroll')?.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      });
+    }
+    return;
+  }
+
+  // Structural transitions (step, product, photo, slot, placement, orientation, submitted, reset)
   stage3D.updateFromState(state);
   renderAllSteps(state);
 
-  if (changeType === 'product' && detail?.changed) {
+  if (changeType === 'step' && detail?.spotlightUpload1) {
+    requestAnimationFrame(() => {
+      stepPhotoCtrl.spotlightTarget('photo-1');
+    });
+  } else if (changeType === 'product' && detail?.changed) {
     if (state.productId === 'lamp-2' && state.cyl2Mode === 'front') {
       stage3D.swingCameraTo(0, 80);
     } else if (state.productId === 'lamp-1') {
@@ -301,30 +417,31 @@ intakeStore.subscribe((state, changeType, detail) => {
     }
   } else if (changeType === 'photo' && detail?.swingCamera && state.productId === 'lamp-2') {
     stage3D.swingCameraTo(state.slots[detail.slotIdx].angleDeg, 80);
-  } else if (changeType === 'slot' && detail?.swingCamera && state.productId === 'lamp-2') {
-    stage3D.swingCameraTo(state.slots[detail.slotIdx].angleDeg, 80);
-  } else if (changeType === 'placement' && detail?.swingCamera && state.productId === 'lamp-2') {
-    if (detail.mode === 'front') {
-      stage3D.swingCameraTo(0, 80);
-    } else if (detail.mode === 'opposite') {
-      stage3D.swingCameraTo(state.slots[state.activeSlot].angleDeg, 80);
-    }
-  } else if (changeType === 'reminder') {
+  } else if (changeType === 'slot') {
     if (detail?.swingCamera && state.productId === 'lamp-2') {
-      stage3D.swingCameraTo(state.slots[1].angleDeg, 80);
+      stage3D.swingCameraTo(state.slots[detail.slotIdx].angleDeg, 80);
     }
-    requestAnimationFrame(() => {
-      document.getElementById('options-scroll')?.scrollTo({ top: 0, behavior: 'smooth' });
-      stepPhotoCtrl.pulseUploadCta({ scroll: false });
-    });
+    if (detail?.enteredStageC) {
+      requestAnimationFrame(() => {
+        stepPhotoCtrl.spotlightTarget('photo-2');
+      });
+    }
+  } else if (changeType === 'placement' && detail?.swingCamera && state.productId === 'lamp-2') {
+    if (detail.mode === 'front' || detail.mode === 'opposite') {
+      stage3D.swingCameraTo(0, 80);
+    }
   } else if (changeType === 'reset') {
     stage3D.resetCameraForProduct(state.productId, state.orientation);
   }
 });
 
-// Initial paint
+// Initial paint — render steps even if 3D stage encounters an unexpected error
 const initialState = intakeStore.getState();
-stage3D.updateFromState(initialState);
+try {
+  stage3D.updateFromState(initialState);
+} catch (err) {
+  console.error('[main] Initial 3D paint failed:', err);
+}
 renderAllSteps(initialState);
 
 // Asynchronously swap in photorealistic public/samples/sample-1.jpg & sample-2.jpg
@@ -333,4 +450,4 @@ loadAllSamplePhotos((slotIdx, asset) => {
 });
 
 // Non-blocking live calibration sync from `studio_display_config/active`
-hydrateStudioDisplayConfig(db, handleCalibrationUpdated);
+Promise.resolve(hydrateStudioDisplayConfig(db, handleCalibrationUpdated)).catch(() => {});

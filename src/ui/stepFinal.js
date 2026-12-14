@@ -1,32 +1,53 @@
 import { brandConfig, buildMessengerFollowUp } from '../config/brandConfig.js';
 import { getProductById } from '../config/productCatalog.js';
+import {
+  getCaptionDisplayText,
+  getCaptionFontSpec,
+  getCaptionStyleSpec,
+  isCaptionActive,
+} from '../engines/captionRenderer.js';
 import { getSlotWrapDeg } from '../engines/cropPhysics.js';
 import { drawSlotCropThumbnail } from '../engines/litTextureEngine.js';
-import { getUploadedPhotoCount, hasAllRequiredPhotos } from '../state/intakeStore.js';
+import {
+  getFirstMissingRequirement,
+  getUploadedPhotoCount,
+  hasAllRequiredChoices,
+} from '../state/intakeStore.js';
+import { formatRearWallLabel } from './rearWallCard.js';
+import { validateContactValue } from '../utils/contactValidation.js';
 
 const CHANNEL_META = {
   messenger: {
     pillLabel: 'Facebook Messenger',
     inputLabel: 'Your Name on Facebook',
-    placeholder: 'e.g., Sarah Thompson',
+    placeholder: '',
     type: 'text',
+    inputmode: 'text',
     autocomplete: 'name',
+    autocapitalize: '',
+    spellcheck: '',
     hint: 'So I can match your preview right to our Facebook chat.',
   },
   email: {
     pillLabel: 'Email',
     inputLabel: 'Email Address',
-    placeholder: 'e.g., sarah@example.com',
+    placeholder: 'e.g., name@example.com',
     type: 'email',
+    inputmode: 'email',
     autocomplete: 'email',
+    autocapitalize: 'none',
+    spellcheck: 'false',
     hint: 'I’ll email your free preview — never any spam.',
   },
   sms: {
     pillLabel: 'Text / SMS',
     inputLabel: 'Mobile Number',
-    placeholder: 'e.g., (403) 555-0148',
+    placeholder: 'e.g., 403-555-1234',
     type: 'tel',
+    inputmode: 'tel',
     autocomplete: 'tel',
+    autocapitalize: '',
+    spellcheck: '',
     hint: 'I’ll text your free preview straight to your phone.',
   },
 };
@@ -37,6 +58,26 @@ function escapeHtml(text) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+/**
+ * Format standard 10- or 11-digit North American phone numbers cleanly as `(780) 660-4782`.
+ * Leaves non-standard / international numbers untouched.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function formatPhoneForDisplay(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length === 10) {
+    return `(${digits.slice(0, 3)}) ${digits.slice(3, 6)}-${digits.slice(6)}`;
+  }
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return `(${digits.slice(1, 4)}) ${digits.slice(4, 7)}-${digits.slice(7)}`;
+  }
+  return trimmed;
 }
 
 async function copyToClipboard(text) {
@@ -61,6 +102,8 @@ async function copyToClipboard(text) {
 }
 
 function getLockPillLabel(state) {
+  const missing = getFirstMissingRequirement(state);
+  if (missing?.kind === 'rear-wall') return 'Pick back glow';
   if (state.productId === 'lamp-2') {
     const count = getUploadedPhotoCount(state);
     return count === 0 ? '2 photos req.' : 'Add Photo 2';
@@ -70,53 +113,77 @@ function getLockPillLabel(state) {
 
 function buildOrderSummaryDetail(state) {
   const product = getProductById(state.productId);
+  const captionActive = isCaptionActive(state.caption);
   if (product.id === 'frame-1') {
     const ori = state.orientation === 'landscape' ? 'Landscape (wide)' : 'Portrait (tall)';
     return `${ori} · 1 photo`;
   }
   if (product.id === 'lamp-2') {
-    const w0 = Math.round(getSlotWrapDeg(state.slots[0]));
-    const w1 = Math.round(getSlotWrapDeg(state.slots[1]));
+    const w0 = Math.round(getSlotWrapDeg(state.slots[0], undefined, captionActive));
+    const w1 = Math.round(getSlotWrapDeg(state.slots[1], undefined, captionActive));
     const mode =
       state.cyl2Mode === 'opposite'
-        ? 'Opposite sides'
+        ? 'Side-to-side'
         : state.cyl2Mode === 'custom'
           ? 'Custom spacing'
           : 'Side-by-side front';
     return `${mode} · ${w0}° & ${w1}° wrap`;
   }
-  const w0 = Math.round(getSlotWrapDeg(state.slots[0]));
+  const w0 = Math.round(getSlotWrapDeg(state.slots[0], undefined, captionActive));
   return `1 photo · ${w0}° wrap around lamp`;
+}
+
+function buildSummaryExtrasHtml(state, wrapperClass = 'final-summary-extras') {
+  const chips = [];
+  if (state.productId !== 'frame-1') {
+    const rearText = formatRearWallLabel(state.rearWallChoice);
+    if (rearText) {
+      chips.push(`<span class="final-extra-chip">Back: ${escapeHtml(rearText)}</span>`);
+    }
+  }
+  if (isCaptionActive(state.caption)) {
+    const text = getCaptionDisplayText(state.caption);
+    const fontLabel = getCaptionFontSpec(state.caption.fontId).label;
+    const styleLabel = getCaptionStyleSpec(state.caption.style).label;
+    const titleAttr = `${fontLabel} · ${styleLabel}`;
+    chips.push(
+      `<span class="final-extra-chip is-caption" title="${escapeHtml(titleAttr)}">Caption: “${escapeHtml(text)}”</span>`
+    );
+  }
+  if (chips.length === 0) return '';
+  return `<div class="${wrapperClass}">${chips.join('')}</div>`;
 }
 
 function validateCustomer(customer) {
   const firstName = String(customer?.firstName || '').trim();
   const channel = customer?.contactChannel || 'messenger';
-  const contactValue = String(customer?.contactValue || '').trim();
 
   if (!firstName) {
-    return { valid: false, field: 'firstName', message: 'Please enter your first name.' };
+    return {
+      valid: false,
+      field: 'firstName',
+      message: 'Please enter your first name.',
+      normalizedFirstName: '',
+      normalizedContact: '',
+    };
   }
-  if (!contactValue) {
-    if (channel === 'email') {
-      return { valid: false, field: 'contactValue', message: 'Please enter your email address.' };
-    }
-    if (channel === 'sms') {
-      return { valid: false, field: 'contactValue', message: 'Please enter your mobile number.' };
-    }
+  const contactCheck = validateContactValue(channel, customer?.contactValue);
+  if (!contactCheck.valid) {
     return {
       valid: false,
       field: 'contactValue',
-      message: 'Please enter your name on Facebook so I can reply with your preview.',
+      message: contactCheck.message,
+      normalizedFirstName: firstName,
+      normalizedContact: contactCheck.normalized,
     };
   }
-  if (channel === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactValue)) {
-    return { valid: false, field: 'contactValue', message: 'Please double-check your email address.' };
-  }
-  if (channel === 'sms' && contactValue.replace(/\D/g, '').length < 7) {
-    return { valid: false, field: 'contactValue', message: 'Please enter a valid phone number.' };
-  }
-  return { valid: true, field: null, message: '' };
+  return {
+    valid: true,
+    field: null,
+    message: '',
+    normalizedFirstName: firstName,
+    normalizedContact: contactCheck.normalized,
+  };
 }
 
 /**
@@ -138,7 +205,7 @@ function validateCustomer(customer) {
 export function renderStepFinal(container, state, handlers) {
   if (!container) return;
 
-  const unlocked = hasAllRequiredPhotos(state);
+  const unlocked = hasAllRequiredChoices(state);
   const isSubmitted = Boolean(state.submitted);
   const isOpen = (state.activeStep === 3 && unlocked) || isSubmitted;
   const product = getProductById(state.productId);
@@ -153,11 +220,52 @@ export function renderStepFinal(container, state, handlers) {
     const heading = firstName ? `You’re all set, ${firstName}!` : 'You’re all set!';
     const ref = state.orderRef;
     const msgText = buildMessengerFollowUp(ref);
-    const channelLabel = CHANNEL_META[state.customer?.contactChannel]?.pillLabel || 'Facebook Messenger';
+    const submittedChannel = CHANNEL_META[state.customer?.contactChannel]
+      ? state.customer.contactChannel
+      : 'messenger';
+    const rawContact = String(state.customer?.contactValue || '').trim();
 
     const eyebrow = state.isRevision
-      ? 'Updated Preview Request Received'
-      : 'Preview Request Received';
+      ? 'Updated Request Received'
+      : 'Request Received';
+
+    let turnaroundHtml = '';
+    if (submittedChannel === 'sms') {
+      const formattedPhone = formatPhoneForDisplay(rawContact);
+      turnaroundHtml = `
+        I’ll double-check your photo for sharpness and text a more realistic preview of your finished keepsake to
+        <strong>${escapeHtml(formattedPhone)}</strong> within 24 hours — nothing gets made until you love it.
+      `;
+    } else if (submittedChannel === 'email') {
+      turnaroundHtml = `
+        I’ll double-check your photo for sharpness and email a more realistic preview of your finished keepsake to
+        <strong>${escapeHtml(rawContact)}</strong> within 24 hours — nothing gets made until you love it.
+      `;
+    } else {
+      turnaroundHtml = `
+        I’ll double-check your photo for sharpness and send a more realistic preview of your finished keepsake in our
+        Facebook chat within 24 hours — nothing gets made until you love it.
+      `;
+    }
+
+    const messengerHelperHtml =
+      submittedChannel === 'messenger'
+        ? `
+        <div class="confirm-messenger-box" data-confirm-messenger-box>
+          <p class="confirm-messenger-note">
+            Already messaging me on Facebook? Drop your code in our chat so I see your upload right away.
+          </p>
+          <p class="confirm-msg-preview">“${escapeHtml(msgText)}”</p>
+          <button type="button" class="btn btn-secondary confirm-messenger-copy-btn" data-copy-messenger>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+            <span data-copy-label>Copy Quick Note</span>
+          </button>
+        </div>
+      `
+        : '';
 
     container.innerHTML = `
       <div class="confirmation-card" role="status" aria-live="polite">
@@ -171,25 +279,31 @@ export function renderStepFinal(container, state, handlers) {
 
         <div class="confirm-ref-box">
           <span class="confirm-ref-label">Your Reference Number</span>
-          <span class="confirm-ref-code">${escapeHtml(ref)}</span>
+          <div class="confirm-ref-code-row">
+            <span class="confirm-ref-code">${escapeHtml(ref)}</span>
+            <button
+              type="button"
+              class="confirm-ref-copy-btn"
+              data-copy-ref
+              aria-label="Copy reference number ${escapeHtml(ref)}"
+              title="Copy reference number"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <span data-copy-ref-label>Copy</span>
+            </button>
+          </div>
           <span class="confirm-ref-sub">${escapeHtml(product.shortName)} · ${escapeHtml(buildOrderSummaryDetail(state))}</span>
+          ${buildSummaryExtrasHtml(state, 'confirm-ref-extras')}
         </div>
 
         <p class="confirm-turnaround">
-          ${escapeHtml(brandConfig.turnaroundPromise)} I’ll follow up via <strong>${escapeHtml(channelLabel)}</strong>
-          (${escapeHtml(state.customer?.contactValue || '')}).
+          ${turnaroundHtml}
         </p>
 
-        <div class="confirm-messenger-box">
-          <p class="confirm-msg-preview">“${escapeHtml(msgText)}”</p>
-          <button type="button" class="btn btn-primary btn-full" data-copy-messenger>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-            </svg>
-            <span data-copy-label>Copy Message for Facebook Messenger</span>
-          </button>
-        </div>
+        ${messengerHelperHtml}
 
         <p class="confirm-3d-tip">Feel free to keep spinning your glowing preview while you wait.</p>
 
@@ -200,15 +314,29 @@ export function renderStepFinal(container, state, handlers) {
       </div>
     `;
 
+    const copyRefBtn = container.querySelector('[data-copy-ref]');
+    const copyRefLabel = container.querySelector('[data-copy-ref-label]');
+    copyRefBtn?.addEventListener('click', async () => {
+      const ok = await copyToClipboard(ref);
+      if (ok && copyRefLabel) {
+        copyRefLabel.textContent = 'Copied!';
+        copyRefBtn.classList.add('is-copied');
+        setTimeout(() => {
+          copyRefLabel.textContent = 'Copy';
+          copyRefBtn.classList.remove('is-copied');
+        }, 2000);
+      }
+    });
+
     const copyBtn = container.querySelector('[data-copy-messenger]');
     const copyLabel = container.querySelector('[data-copy-label]');
     copyBtn?.addEventListener('click', async () => {
       const ok = await copyToClipboard(msgText);
       if (ok && copyLabel) {
-        copyLabel.textContent = '✓ Copied! Paste in Messenger';
+        copyLabel.textContent = 'Copied!';
         copyBtn.classList.add('is-copied');
         setTimeout(() => {
-          copyLabel.textContent = 'Copy Message for Facebook Messenger';
+          copyLabel.textContent = 'Copy Quick Note';
           copyBtn.classList.remove('is-copied');
         }, 2200);
       }
@@ -301,6 +429,7 @@ export function renderStepFinal(container, state, handlers) {
           <div class="final-summary-copy">
             <div class="final-summary-title">${escapeHtml(product.shortName)}</div>
             <div class="final-summary-sub">${escapeHtml(buildOrderSummaryDetail(state))}</div>
+            ${buildSummaryExtrasHtml(state, 'final-summary-extras')}
           </div>
           <button type="button" class="btn-link-edit" data-adjust-photos ${state.submitting ? 'disabled' : ''}>Adjust</button>
         </div>
@@ -308,14 +437,13 @@ export function renderStepFinal(container, state, handlers) {
         <form class="final-form" data-final-form novalidate>
           <div class="field-group">
             <label class="control-label" for="customer-notes">
-              Notes or Special Requests <span class="optional-tag">(optional)</span>
+              Notes <span class="optional-tag">(optional)</span>
             </label>
             <textarea
               id="customer-notes"
               class="text-input text-area"
               rows="2"
               maxlength="1000"
-              placeholder="e.g., Needed for an anniversary gift, or brighten faces slightly"
             >${escapeHtml(state.customer?.notes || '')}</textarea>
           </div>
 
@@ -328,9 +456,10 @@ export function renderStepFinal(container, state, handlers) {
               maxlength="80"
               autocomplete="given-name"
               required
-              placeholder="e.g., Sarah"
+              aria-describedby="customer-first-name-error"
               value="${escapeHtml(state.customer?.firstName || '')}"
             />
+            <p class="field-error-msg" id="customer-first-name-error" data-first-name-error role="alert" hidden></p>
           </div>
 
           <div class="field-group">
@@ -345,14 +474,19 @@ export function renderStepFinal(container, state, handlers) {
             <input
               id="customer-contact-value"
               type="${chMeta.type}"
+              inputmode="${chMeta.inputmode}"
               class="text-input"
               maxlength="160"
               autocomplete="${chMeta.autocomplete}"
+              ${chMeta.autocapitalize ? `autocapitalize="${chMeta.autocapitalize}"` : ''}
+              ${chMeta.spellcheck ? `spellcheck="${chMeta.spellcheck}"` : ''}
               required
-              placeholder="${escapeHtml(chMeta.placeholder)}"
+              aria-describedby="customer-contact-error customer-contact-hint"
+              ${chMeta.placeholder ? `placeholder="${escapeHtml(chMeta.placeholder)}"` : ''}
               value="${escapeHtml(state.customer?.contactValue || '')}"
             />
-            <p class="field-hint">${escapeHtml(chMeta.hint)}</p>
+            <p class="field-error-msg" id="customer-contact-error" data-contact-error role="alert" hidden></p>
+            <p class="field-hint" id="customer-contact-hint">${escapeHtml(chMeta.hint)}</p>
           </div>
 
           <p class="form-error-msg" data-form-error role="alert" ${state.submitError ? '' : 'hidden'}>
@@ -424,19 +558,65 @@ export function renderStepFinal(container, state, handlers) {
 
   const notesEl = container.querySelector('#customer-notes');
   const firstNameEl = container.querySelector('#customer-first-name');
+  const firstNameErrorEl = container.querySelector('[data-first-name-error]');
   const contactEl = container.querySelector('#customer-contact-value');
+  const contactErrorEl = container.querySelector('[data-contact-error]');
   const errorEl = container.querySelector('[data-form-error]');
+
+  function setFieldError(inputEl, msgEl, message) {
+    if (inputEl) {
+      inputEl.classList.add('is-invalid');
+      inputEl.setAttribute('aria-invalid', 'true');
+    }
+    if (msgEl) {
+      msgEl.textContent = message;
+      msgEl.hidden = false;
+    }
+  }
+
+  function clearFieldError(inputEl, msgEl) {
+    if (inputEl) {
+      inputEl.classList.remove('is-invalid');
+      inputEl.removeAttribute('aria-invalid');
+    }
+    if (msgEl) {
+      msgEl.textContent = '';
+      msgEl.hidden = true;
+    }
+  }
 
   notesEl?.addEventListener('input', () => {
     handlers.onUpdateCustomer({ notes: notesEl.value });
   });
+
   firstNameEl?.addEventListener('input', () => {
     if (errorEl) errorEl.hidden = true;
+    if (firstNameEl.value.trim().length > 0) {
+      clearFieldError(firstNameEl, firstNameErrorEl);
+    }
     handlers.onUpdateCustomer({ firstName: firstNameEl.value });
   });
+
   contactEl?.addEventListener('input', () => {
     if (errorEl) errorEl.hidden = true;
     handlers.onUpdateCustomer({ contactValue: contactEl.value });
+    if (contactEl.getAttribute('aria-invalid') === 'true') {
+      const check = validateContactValue(channel, contactEl.value);
+      if (check.valid || contactEl.value.trim() === '') {
+        clearFieldError(contactEl, contactErrorEl);
+      }
+    }
+  });
+
+  contactEl?.addEventListener('blur', () => {
+    const raw = contactEl.value;
+    if (!raw.trim()) return;
+    const check = validateContactValue(channel, raw);
+    if (!check.valid) {
+      setFieldError(contactEl, contactErrorEl, check.message);
+    } else {
+      clearFieldError(contactEl, contactErrorEl);
+    }
   });
 
   container.querySelectorAll('[data-channel]').forEach((btn) => {
@@ -444,7 +624,10 @@ export function renderStepFinal(container, state, handlers) {
       if (state.submitting) return;
       const nextCh = btn.getAttribute('data-channel');
       if (nextCh && nextCh !== channel) {
-        handlers.onUpdateCustomer({ contactChannel: nextCh });
+        clearFieldError(contactEl, contactErrorEl);
+        if (contactEl) contactEl.value = '';
+        if (errorEl) errorEl.hidden = true;
+        handlers.onUpdateCustomer({ contactChannel: nextCh, contactValue: '' });
       }
     });
   });
@@ -452,20 +635,34 @@ export function renderStepFinal(container, state, handlers) {
   container.querySelector('[data-final-form]')?.addEventListener('submit', (e) => {
     e.preventDefault();
     if (state.submitting) return;
+    if (errorEl) errorEl.hidden = true;
+    clearFieldError(firstNameEl, firstNameErrorEl);
+    clearFieldError(contactEl, contactErrorEl);
+
     const check = validateCustomer({
       firstName: firstNameEl?.value,
       contactChannel: channel,
       contactValue: contactEl?.value,
     });
     if (!check.valid) {
-      if (errorEl) {
-        errorEl.textContent = check.message;
-        errorEl.hidden = false;
+      const targetInput = check.field === 'firstName' ? firstNameEl : contactEl;
+      const targetMsg = check.field === 'firstName' ? firstNameErrorEl : contactErrorEl;
+      setFieldError(targetInput, targetMsg, check.message);
+      if (targetInput) {
+        try {
+          targetInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } catch {
+          // ignore in non-browser environments
+        }
+        targetInput.focus();
       }
-      if (check.field === 'firstName') firstNameEl?.focus();
-      else contactEl?.focus();
       return;
     }
+
+    handlers.onUpdateCustomer({
+      firstName: check.normalizedFirstName,
+      contactValue: check.normalizedContact,
+    });
     handlers.onSubmit();
   });
 }

@@ -116,6 +116,30 @@ service cloud.firestore {
         && (specs.size() < 2 || isValidPhotoSpec(specs[1]));
     }
 
+    function isValidCaptionMap(caption) {
+      return caption is map
+        && caption.keys().hasOnly(['enabled', 'text', 'fontId', 'style', 'stripHeightMm'])
+        && caption.keys().hasAll(['enabled', 'text', 'fontId', 'style', 'stripHeightMm'])
+        && caption.enabled is bool
+        && caption.text is string
+        && caption.text.size() <= 35
+        && caption.fontId in [
+          'serif',
+          'engraved',
+          'editorial',
+          'sans',
+          'geometric',
+          'rounded',
+          'script',
+          'romantic',
+          'brush'
+        ]
+        && caption.style in ['light-band', 'dark-band']
+        && caption.stripHeightMm is number
+        && caption.stripHeightMm >= 0
+        && caption.stripHeightMm <= 30;
+    }
+
     function isValidIntakeSubmission(data, submissionId) {
       return isValidSubmissionId(submissionId)
         && data.keys().hasOnly([
@@ -130,6 +154,8 @@ service cloud.firestore {
           'orientationAutoDetected',
           'warmthTone',
           'cyl2Mode',
+          'rearWallMode',
+          'caption',
           'notes',
           'customer',
           'photoSpecs'
@@ -165,6 +191,12 @@ service cloud.firestore {
         && data.orientationAutoDetected is bool
         && data.warmthTone == '4000K'
         && (data.cyl2Mode == null || data.cyl2Mode in ['front', 'opposite', 'custom'])
+        && (
+          !('rearWallMode' in data)
+          || (data.productId == 'frame-1' && data.rearWallMode == null)
+          || (data.productId in ['lamp-1', 'lamp-2'] && data.rearWallMode in ['diffused', 'solid'])
+        )
+        && (!('caption' in data) || isValidCaptionMap(data.caption))
         && data.notes is string
         && data.notes.size() <= 1000
         && isValidCustomerMap(data.customer)

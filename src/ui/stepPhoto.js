@@ -1,4 +1,5 @@
 import { brandConfig } from '../config/brandConfig.js';
+import { isCaptionReserved } from '../engines/captionRenderer.js';
 import {
   describeWrapCoverage,
   evaluateClarityForSlot,
@@ -7,8 +8,20 @@ import {
 } from '../engines/cropPhysics.js';
 import { mountCropper2D } from '../engines/cropper2D.js';
 import { drawSlotCropThumbnail } from '../engines/litTextureEngine.js';
-import { getLamp2Stage, getUploadedPhotoCount, hasAllRequiredPhotos } from '../state/intakeStore.js';
+import {
+  getLamp2Stage,
+  getUploadedPhotoCount,
+  hasAllRequiredChoices,
+} from '../state/intakeStore.js';
+import { bindCaptionCard, buildCaptionCardHtml, syncCaptionCard } from './captionCard.js';
 import { buildTopDownArcPath, mountCustomLampDial } from './customLampDial.js';
+import {
+  bindRearWallCard,
+  buildRearWallCardHtml,
+  formatRearWallLabel,
+  syncRearWallCard,
+} from './rearWallCard.js';
+import { clearSpotlightBanners, spotlightCard } from './spotlight.js';
 
 function escapeHtml(text) {
   return String(text ?? '')
@@ -229,8 +242,10 @@ function buildPlaqueOrientationHtml(state) {
           data-set-orientation="portrait"
           aria-pressed="${state.orientation === 'portrait' ? 'true' : 'false'}"
         >
-          <span class="orient-icon orient-portrait" aria-hidden="true"></span>
-          <span>Portrait · Tall</span>
+          <span class="orient-icon-wrap" aria-hidden="true">
+            <img class="orient-icon-img" src="/assets/icon-frame-1.png" alt="" draggable="false" />
+          </span>
+          <span class="orient-btn-label">Portrait · Tall</span>
         </button>
         <button
           type="button"
@@ -238,8 +253,10 @@ function buildPlaqueOrientationHtml(state) {
           data-set-orientation="landscape"
           aria-pressed="${state.orientation === 'landscape' ? 'true' : 'false'}"
         >
-          <span class="orient-icon orient-landscape" aria-hidden="true"></span>
-          <span>Landscape · Wide</span>
+          <span class="orient-icon-wrap" aria-hidden="true">
+            <img class="orient-icon-img" src="/assets/icon-orient-landscape.png" alt="" draggable="false" />
+          </span>
+          <span class="orient-btn-label">Landscape · Wide</span>
         </button>
       </div>
     </div>
@@ -260,8 +277,13 @@ function buildPlacementSectionHtml(state) {
           data-cyl2-mode="front"
           aria-pressed="${state.cyl2Mode === 'front' ? 'true' : 'false'}"
         >
-          <span class="placement-btn-title">Side-by-Side Front</span>
-          <span class="placement-btn-sub">Both visible together</span>
+          <span class="placement-icon-wrap" aria-hidden="true">
+            <img class="placement-icon-img" src="/assets/icon-layout-side-by-side.png" alt="" draggable="false" />
+          </span>
+          <span class="placement-btn-copy">
+            <span class="placement-btn-title">Side-by-Side Front</span>
+            <span class="placement-btn-sub">Both visible together</span>
+          </span>
         </button>
         <button
           type="button"
@@ -269,8 +291,13 @@ function buildPlacementSectionHtml(state) {
           data-cyl2-mode="opposite"
           aria-pressed="${state.cyl2Mode === 'opposite' ? 'true' : 'false'}"
         >
-          <span class="placement-btn-title">Opposite Sides</span>
-          <span class="placement-btn-sub">Front &amp; back widest wrap</span>
+          <span class="placement-icon-wrap" aria-hidden="true">
+            <img class="placement-icon-img" src="/assets/icon-layout-opposite.png" alt="" draggable="false" />
+          </span>
+          <span class="placement-btn-copy">
+            <span class="placement-btn-title">Side-to-Side</span>
+            <span class="placement-btn-sub">Widest wrap · Left &amp; right</span>
+          </span>
         </button>
         <button
           type="button"
@@ -278,8 +305,13 @@ function buildPlacementSectionHtml(state) {
           data-cyl2-mode="custom"
           aria-pressed="${state.cyl2Mode === 'custom' ? 'true' : 'false'}"
         >
-          <span class="placement-btn-title">Custom Spacing</span>
-          <span class="placement-btn-sub">Drag around 360°</span>
+          <span class="placement-icon-wrap" aria-hidden="true">
+            <img class="placement-icon-img" src="/assets/icon-layout-custom.png" alt="" draggable="false" />
+          </span>
+          <span class="placement-btn-copy">
+            <span class="placement-btn-title">Custom Spacing</span>
+            <span class="placement-btn-sub">Drag around 360°</span>
+          </span>
         </button>
       </div>
       ${state.cyl2Mode === 'custom' ? `<div data-custom-dial-host></div>` : ''}
@@ -317,8 +349,10 @@ export function createStepPhotoController(container, handlers) {
     const titleEl = root.querySelector('[data-hs-title]');
     const subEl = root.querySelector('[data-hs-sub]');
 
+    const captionActive = isCaptionReserved(state.caption);
+
     if (state.productId === 'lamp-1') {
-      const w0 = getSlotWrapDeg(state.slots[0]);
+      const w0 = getSlotWrapDeg(state.slots[0], undefined, captionActive);
       arc0?.setAttribute('d', buildTopDownArcPath(34, 34, 20, 0, w0));
       const pct = Math.round((w0 / 360) * 100);
       if (titleEl) titleEl.textContent = `${describeWrapCoverage(w0)} · ${Math.round(w0)}°`;
@@ -326,8 +360,8 @@ export function createStepPhotoController(container, handlers) {
     } else if (state.productId === 'lamp-2') {
       const s0 = state.slots[0];
       const s1 = state.slots[1];
-      const w0 = getSlotWrapDeg(s0);
-      const w1 = getSlotWrapDeg(s1);
+      const w0 = getSlotWrapDeg(s0, undefined, captionActive);
+      const w1 = getSlotWrapDeg(s1, undefined, captionActive);
       const s1Ready = !s1.isSample;
       arc0?.setAttribute('d', buildTopDownArcPath(34, 34, 20, s0.angleDeg, w0));
       if (arc1) {
@@ -335,7 +369,7 @@ export function createStepPhotoController(container, handlers) {
         arc1.setAttribute('stroke-dasharray', s1Ready ? '' : '3 3');
         arc1.setAttribute('opacity', s1Ready ? '1' : '0.45');
       }
-      const { nearGapDeg } = getLamp2GapDegrees(s0, s1);
+      const { nearGapDeg } = getLamp2GapDegrees(s0, s1, undefined, captionActive);
       if (titleEl) {
         titleEl.textContent = s1Ready
           ? `Photo 1: ${Math.round(w0)}° · Photo 2: ${Math.round(w1)}°`
@@ -356,6 +390,7 @@ export function createStepPhotoController(container, handlers) {
       slot: state.slots[slotIdx],
       productId: state.productId,
       orientation: state.orientation,
+      captionActive: isCaptionReserved(state.caption),
     });
 
     const frame = container?.querySelector('[data-cropper-frame]');
@@ -392,19 +427,69 @@ export function createStepPhotoController(container, handlers) {
     if (dialHandle) dialHandle.update(state);
   }
 
+  function syncRearWall(state) {
+    latestState = state;
+    clearSpotlightBanners(container);
+    syncRearWallCard(container, state);
+    if (state.productId === 'lamp-2') {
+      const continueBtn = container?.querySelector('[data-step2-continue]');
+      if (continueBtn) {
+        continueBtn.textContent = state.rearWallChoice
+          ? 'All Set — Continue to Final Details →'
+          : 'Continue to Final Details →';
+      }
+    }
+  }
+
+  function syncCaption(state, opts = {}) {
+    latestState = state;
+    syncCaptionCard(container, state, opts);
+  }
+
+  function spotlightTarget(targetKind = 'photo-1', reminderText = '') {
+    let target = null;
+    if (targetKind === 'rear-wall') {
+      target = container?.querySelector('[data-rear-wall-card]');
+    } else if (targetKind === 'photo-2') {
+      target =
+        container?.querySelector('[data-upload-hero="1"]') ||
+        container?.querySelector('[data-upload-hero]') ||
+        container?.querySelector('[data-upload-slot="1"]');
+    } else {
+      target =
+        container?.querySelector('[data-upload-hero="0"]') ||
+        container?.querySelector('[data-upload-hero]') ||
+        container?.querySelector('[data-upload-slot="0"]');
+    }
+    return spotlightCard(target, reminderText);
+  }
+
+  function hasMountedTarget(targetKind) {
+    if (!container) return false;
+    if (targetKind === 'rear-wall') return Boolean(container.querySelector('[data-rear-wall-card]'));
+    if (targetKind === 'photo-2') {
+      return Boolean(
+        container.querySelector('[data-upload-hero="1"]') || container.querySelector('[data-upload-slot="1"]')
+      );
+    }
+    return Boolean(
+      container.querySelector('[data-upload-hero="0"]') || container.querySelector('[data-upload-slot="0"]')
+    );
+  }
+
   function pulseUploadCta({ scroll = true } = {}) {
     const target =
       container?.querySelector('[data-upload-hero]') ||
       container?.querySelector('[data-upload-slot]');
     if (!target) return;
-    target.classList.remove('is-pulsing');
-    // Force reflow so repeat taps replay the warm pulse cleanly
-    void target.offsetWidth;
-    target.classList.add('is-pulsing');
     if (scroll) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      spotlightCard(target);
+      return;
     }
-    setTimeout(() => target.classList.remove('is-pulsing'), 1400);
+    target.classList.remove('gate-highlight');
+    void target.offsetWidth;
+    target.classList.add('gate-highlight');
+    setTimeout(() => target.classList.remove('gate-highlight'), 1800);
   }
 
   function render(state) {
@@ -413,11 +498,13 @@ export function createStepPhotoController(container, handlers) {
     disposeWidgets();
 
     const isOpen = state.activeStep === 2 && !state.submitted;
-    const ready = hasAllRequiredPhotos(state);
+    const ready = hasAllRequiredChoices(state);
     const isLamp2 = state.productId === 'lamp-2';
     const isPlaque = state.productId === 'frame-1';
     const stage = isLamp2 ? getLamp2Stage(state) : null;
     const uploadedCount = getUploadedPhotoCount(state);
+    const captionActive = isCaptionReserved(state.caption);
+    const rearLabel = formatRearWallLabel(state.rearWallChoice);
 
     container.classList.toggle('is-open', isOpen);
     container.classList.toggle('is-complete', ready && !isOpen);
@@ -425,20 +512,33 @@ export function createStepPhotoController(container, handlers) {
 
     const stepTitle = isLamp2 ? 'Add & Frame Your Photos' : 'Add & Frame Your Photo';
     let summaryChip = 'No photo yet';
+    let summaryWarn = false;
     if (isLamp2) {
       if (uploadedCount === 0) summaryChip = '0 of 2 photos · Required';
-      else if (uploadedCount === 1) summaryChip = '1 of 2 — Photo 2 required';
-      else {
+      else if (uploadedCount === 1) {
+        summaryChip = '1 of 2 — Photo 2 required';
+        summaryWarn = true;
+      } else if (!rearLabel) {
+        summaryChip = 'Pick back glow · Required';
+        summaryWarn = true;
+      } else {
         const modeTag =
           state.cyl2Mode === 'opposite'
-            ? 'Opposite sides'
+            ? 'Side-to-side'
             : state.cyl2Mode === 'custom'
               ? 'Custom spacing'
               : 'Side-by-side';
-        summaryChip = `Both ready · ${modeTag}`;
+        summaryChip = `Both ready · ${modeTag} · ${rearLabel}`;
       }
     } else if (!state.slots[0].isSample) {
-      summaryChip = `${truncateName(state.slots[0].filename, 20)} · Ready`;
+      if (!isPlaque && !rearLabel) {
+        summaryChip = 'Pick back glow · Required';
+        summaryWarn = true;
+      } else {
+        summaryChip = rearLabel
+          ? `${truncateName(state.slots[0].filename, 16)} · ${rearLabel}`
+          : `${truncateName(state.slots[0].filename, 20)} · Ready`;
+      }
     }
 
     let bodyHtml = '';
@@ -470,11 +570,14 @@ export function createStepPhotoController(container, handlers) {
             slot: slot0,
             productId: state.productId,
             orientation: state.orientation,
+            captionActive,
           });
           bodyHtml = `
             ${isPlaque ? buildPlaqueOrientationHtml(state) : ''}
             ${buildCropperWorkspaceHtml(state, 0, clarity)}
             ${!isPlaque ? buildHorseshoeBlockHtml(state) : ''}
+            ${!isPlaque ? buildRearWallCardHtml(state) : ''}
+            ${buildCaptionCardHtml(state)}
             <button type="button" class="btn btn-primary btn-full" data-step2-continue>
               Continue to Final Details →
             </button>
@@ -515,6 +618,7 @@ export function createStepPhotoController(container, handlers) {
             slot: state.slots[0],
             productId: 'lamp-2',
             orientation: 'portrait',
+            captionActive,
           });
           bodyHtml = `
             ${checklist}
@@ -529,14 +633,14 @@ export function createStepPhotoController(container, handlers) {
               <span>Photo 1 looks great! Your 2-Photo Lamp needs <strong>Photo 2</strong> before sending.</span>
             </div>
             <button type="button" class="btn btn-primary btn-full" data-goto-photo2>
-              Next: Add Photo 2 (Required) →
+              Photo 1 Looks Great → Add Photo 2 (Required)
             </button>
           `;
         } else if (stage === 'C') {
           const readyIdx = !state.slots[0].isSample ? 0 : 1;
           const missingIdx = readyIdx === 0 ? 1 : 0;
           const readySlot = state.slots[readyIdx];
-          const readyWrap = Math.round(getSlotWrapDeg(readySlot));
+          const readyWrap = Math.round(getSlotWrapDeg(readySlot, undefined, captionActive));
           bodyHtml = `
             ${checklist}
             <div class="ready-summary-card">
@@ -566,14 +670,20 @@ export function createStepPhotoController(container, handlers) {
             slot: state.slots[slotIdx],
             productId: 'lamp-2',
             orientation: 'portrait',
+            captionActive,
           });
+          const stageDCta = state.rearWallChoice
+            ? 'All Set — Continue to Final Details →'
+            : 'Continue to Final Details →';
           bodyHtml = `
             ${checklist}
             ${buildCropperWorkspaceHtml(state, slotIdx, clarity)}
             ${buildHorseshoeBlockHtml(state)}
             ${buildPlacementSectionHtml(state)}
+            ${buildRearWallCardHtml(state)}
+            ${buildCaptionCardHtml(state)}
             <button type="button" class="btn btn-primary btn-full" data-step2-continue>
-              Both Photos Ready — Continue to Final Details →
+              ${stageDCta}
             </button>
           `;
         }
@@ -594,7 +704,7 @@ export function createStepPhotoController(container, handlers) {
           <span class="step-header-title">${escapeHtml(stepTitle)}</span>
           ${
             !isOpen
-              ? `<span class="step-summary-chip ${ready ? 'is-ready' : isLamp2 && uploadedCount === 1 ? 'is-warn' : ''}">${escapeHtml(summaryChip)}</span>`
+              ? `<span class="step-summary-chip ${ready ? 'is-ready' : summaryWarn ? 'is-warn' : ''}">${escapeHtml(summaryChip)}</span>`
               : ''
           }
         </span>
@@ -669,6 +779,19 @@ export function createStepPhotoController(container, handlers) {
       });
     });
 
+    // Back of Your Lamp required choice (cylinder lamps only)
+    bindRearWallCard(container, (mode) => {
+      handlers.onSelectRearWall?.(mode);
+    });
+
+    // Optional glowing caption collapsible card
+    bindCaptionCard(
+      container,
+      () => latestState,
+      (patch) => handlers.onUpdateCaption?.(patch),
+      () => handlers.onCaptionFontLoaded?.()
+    );
+
     // Continue to Step 3
     container.querySelector('[data-step2-continue]')?.addEventListener('click', () => {
       handlers.onContinue();
@@ -685,6 +808,7 @@ export function createStepPhotoController(container, handlers) {
             slot: s.slots[idx],
             productId: s.productId,
             orientation: s.orientation,
+            captionActive: isCaptionReserved(s.caption),
           });
           return { state: s, slotIdx: idx, isWarning: c.isWarning };
         },
@@ -712,6 +836,10 @@ export function createStepPhotoController(container, handlers) {
   return {
     render,
     updateLiveMetrics,
+    syncRearWall,
+    syncCaption,
+    spotlightTarget,
+    hasMountedTarget,
     pulseUploadCta,
     dispose: disposeWidgets,
   };

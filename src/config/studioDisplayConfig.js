@@ -60,8 +60,12 @@ export const defaultStudioDisplayConfig = Object.freeze({
     diameterMm: 90,
     heightMm: 140,
     wallThicknessMm: 3.4,
-    topRimHeightMm: 3.6,
-    bottomSkirtMm: 2.5,
+    topRimHeightMm: 2.5,
+    bottomSkirtHeightMm: 5.03, // Exact STEP CAD runnerChannel.grooveDepth (Pane 03 displays 5.0 mm rounded)
+    bottomSkirtMm: 5.03, // Backwards-compatible alias kept synced with bottomSkirtHeightMm
+    printableHeightMm: 132.47, // Exact heightMm - topRimHeightMm - bottomSkirtHeightMm
+    minDeadSpaceDeg: 0, // Max lamp-1 wrap = 360 - minDeadSpaceDeg (360°)
+    maxDeadSpaceDeg: 300, // Min lamp-1 wrap = 360 - maxDeadSpaceDeg (60°)
     rearWallMode: 'diffused',
     rearWallThicknessMm: 2.4, // Pane 02 diffused rear wall default (solid = max(maxT + 0.6, 3.8))
     solidRearWallThicknessMm: 3.8,
@@ -70,7 +74,11 @@ export const defaultStudioDisplayConfig = Object.freeze({
     baseBevelMm: 2.2,
     baseColorHex: '#22252B',
     baseRoughness: 0.62,
-    topRimColorHex: '#EBE8E3',
+    topRimEnabled: true,
+    topRimColorHex: '#22252B',
+    topRimRoughness: 0.58,
+    topRimMetalness: 0.06,
+    topRimSeatOffsetMm: -4.0,
     topRimEmissiveHex: '#FFF1D8',
     topRimEmissiveIntensity: 0.32,
     cordColorHex: '#171513',
@@ -123,7 +131,7 @@ export const defaultStudioDisplayConfig = Object.freeze({
     rimLightIntensity: 0.52,
     tableSpillColor: 0xffdfb8,
     tableSpillOpacity: 0.34,
-    topRimColor: 0xebe8e3,
+    topRimColor: 0x22252b,
     topRimEmissive: 0xfff1d8,
     topRimEmissiveIntensity: 0.32,
     baseColor: 0x22252b,
@@ -157,9 +165,13 @@ export const defaultStudioDisplayConfig = Object.freeze({
       heightMm: 140,
       circumferenceMm: Math.PI * 90,
       wallThicknessMm: 3.4,
-      topRimHeightMm: 3.6,
-      bottomBandMm: 2.5,
-      bottomSkirtMm: 2.5,
+      topRimHeightMm: 2.5,
+      bottomBandMm: 5.03,
+      bottomSkirtMm: 5.03,
+      bottomSkirtHeightMm: 5.03,
+      printableHeightMm: 132.47,
+      minDeadSpaceDeg: 0,
+      maxDeadSpaceDeg: 300,
       baseDiameterMm: 99,
       baseHeightMm: 18,
       baseBevelMm: 2.2,
@@ -189,8 +201,8 @@ export const defaultStudioDisplayConfig = Object.freeze({
 
   wrapLimits: Object.freeze({
     lamp1: Object.freeze({
-      minDeg: 55,
-      maxDeg: 300,
+      minDeg: 60, // 360 - maxDeadSpaceDeg (300°)
+      maxDeg: 360, // 360 - minDeadSpaceDeg (0°)
       defaultCenterDeg: 0,
     }),
     lamp2: Object.freeze({
@@ -199,7 +211,7 @@ export const defaultStudioDisplayConfig = Object.freeze({
       dividerGapDeg: 8,
       presets: Object.freeze({
         front: Object.freeze([-58, 58]),
-        opposite: Object.freeze([0, 180]),
+        opposite: Object.freeze([-90, 90]),
       }),
     }),
   }),
@@ -626,18 +638,86 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     10,
     dCyl.wallThicknessMm
   );
-  const topRimHeightMm = pickFiniteNumber(
-    [rCyl.topRimHeightMm, rCyl.topRimMm, rDimCyl.topRimHeightMm],
-    0,
-    18,
-    dCyl.topRimHeightMm
+  const isLegacyPreParityCylBand =
+    rCyl.bottomSkirtHeightMm === undefined &&
+    rCyl.printableHeightMm === undefined &&
+    rCyl.minDeadSpaceDeg === undefined &&
+    rCyl.maxDeadSpaceDeg === undefined &&
+    Number(rCyl.topRimHeightMm) === 3.6 &&
+    Number(rCyl.bottomSkirtMm) === 2.5;
+  let topRimHeightMm = isLegacyPreParityCylBand
+    ? dCyl.topRimHeightMm
+    : pickFiniteNumber(
+        [rCyl.topRimHeightMm, rCyl.topRimMm, rDimCyl.topRimHeightMm],
+        0,
+        18,
+        dCyl.topRimHeightMm
+      );
+  let bottomSkirtHeightMm = isLegacyPreParityCylBand
+    ? dCyl.bottomSkirtHeightMm
+    : pickFiniteNumber(
+        [
+          rCyl.bottomSkirtHeightMm,
+          rCyl.bottomSkirtMm,
+          rCyl.bottomBandMm,
+          rDimCyl.bottomSkirtHeightMm,
+          rDimCyl.bottomSkirtMm,
+          rDimCyl.bottomBandMm,
+        ],
+        0,
+        20,
+        dCyl.bottomSkirtHeightMm
+      );
+  if (topRimHeightMm + bottomSkirtHeightMm >= cylHeightMm - 10) {
+    topRimHeightMm = dCyl.topRimHeightMm;
+    bottomSkirtHeightMm = dCyl.bottomSkirtHeightMm;
+  }
+  const hasExplicitBandDimension =
+    !isLegacyPreParityCylBand &&
+    [
+      rCyl.heightMm,
+      rDimCyl.heightMm,
+      rCyl.topRimHeightMm,
+      rCyl.topRimMm,
+      rDimCyl.topRimHeightMm,
+      rCyl.bottomSkirtHeightMm,
+      rCyl.bottomSkirtMm,
+      rCyl.bottomBandMm,
+      rDimCyl.bottomSkirtHeightMm,
+      rDimCyl.bottomSkirtMm,
+      rDimCyl.bottomBandMm,
+    ].some((v) => v !== undefined && v !== null && v !== '');
+  const derivedPrintableHeightMm = Math.max(
+    10,
+    Number((cylHeightMm - topRimHeightMm - bottomSkirtHeightMm).toFixed(4))
   );
-  const bottomSkirtMm = pickFiniteNumber(
-    [rCyl.bottomSkirtMm, rCyl.bottomSkirtHeightMm, rCyl.bottomBandMm, rDimCyl.bottomBandMm],
-    0,
-    20,
-    dCyl.bottomSkirtMm
+  const explicitPrintableHeightMm = pickFiniteNumber(
+    [rCyl.printableHeightMm, rDimCyl.printableHeightMm],
+    10,
+    cylHeightMm,
+    null
   );
+  const printableHeightMm =
+    !hasExplicitBandDimension && explicitPrintableHeightMm !== null
+      ? Number(explicitPrintableHeightMm.toFixed(4))
+      : derivedPrintableHeightMm;
+
+  let minDeadSpaceDeg = pickFiniteNumber(
+    [rCyl.minDeadSpaceDeg, rDimCyl.minDeadSpaceDeg],
+    0,
+    330,
+    dCyl.minDeadSpaceDeg
+  );
+  let maxDeadSpaceDeg = pickFiniteNumber(
+    [rCyl.maxDeadSpaceDeg, rDimCyl.maxDeadSpaceDeg],
+    0,
+    350,
+    dCyl.maxDeadSpaceDeg
+  );
+  if (minDeadSpaceDeg >= maxDeadSpaceDeg) {
+    minDeadSpaceDeg = dCyl.minDeadSpaceDeg;
+    maxDeadSpaceDeg = dCyl.maxDeadSpaceDeg;
+  }
   const rawRearMode = typeof rCyl.rearWallMode === 'string' ? rCyl.rearWallMode.trim().toLowerCase() : '';
   const rearWallMode =
     rawRearMode === 'solid' || rawRearMode === 'diffused' ? rawRearMode : dCyl.rearWallMode;
@@ -671,9 +751,33 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     1.0,
     dCyl.baseRoughness
   );
-  const topRimColorHex = pickHexColor(
-    [rCyl.topRimColorHex, rCyl.topRimColor, rLight.topRimColor],
-    dCyl.topRimColorHex
+  const topRimEnabled =
+    typeof rCyl.topRimEnabled === 'boolean' ? rCyl.topRimEnabled : true;
+  const isLegacyPreGltfRimCache =
+    rCyl.topRimEnabled === undefined &&
+    rCyl.topRimRoughness === undefined &&
+    rCyl.topRimSeatOffsetMm === undefined &&
+    parseHexColor(rCyl.topRimColorHex, null) === '#EBE8E3';
+  const topRimColorHex = isLegacyPreGltfRimCache
+    ? dCyl.topRimColorHex
+    : pickHexColor([rCyl.topRimColorHex, rCyl.topRimColor], dCyl.topRimColorHex);
+  const topRimRoughness = pickFiniteNumber(
+    [rCyl.topRimRoughness],
+    0.05,
+    1.0,
+    dCyl.topRimRoughness
+  );
+  const topRimMetalness = pickFiniteNumber(
+    [rCyl.topRimMetalness],
+    0,
+    1.0,
+    dCyl.topRimMetalness
+  );
+  const topRimSeatOffsetMm = pickFiniteNumber(
+    [rCyl.topRimSeatOffsetMm],
+    -12,
+    12,
+    dCyl.topRimSeatOffsetMm
   );
   const topRimEmissiveHex = pickHexColor(
     [rCyl.topRimEmissiveHex, rCyl.topRimEmissive, rLight.topRimEmissive],
@@ -692,7 +796,11 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     heightMm: cylHeightMm,
     wallThicknessMm: cylWallMm,
     topRimHeightMm,
-    bottomSkirtMm,
+    bottomSkirtHeightMm,
+    bottomSkirtMm: bottomSkirtHeightMm,
+    printableHeightMm,
+    minDeadSpaceDeg,
+    maxDeadSpaceDeg,
     rearWallMode,
     rearWallThicknessMm,
     solidRearWallThicknessMm,
@@ -701,7 +809,11 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     baseBevelMm,
     baseColorHex,
     baseRoughness,
+    topRimEnabled,
     topRimColorHex,
+    topRimRoughness,
+    topRimMetalness,
+    topRimSeatOffsetMm,
     topRimEmissiveHex,
     topRimEmissiveIntensity,
     cordColorHex: cylCordHex,
@@ -931,8 +1043,12 @@ export function resolveStudioDisplayConfig(remoteDoc) {
       circumferenceMm: Math.PI * nextCylinder.diameterMm,
       wallThicknessMm: nextCylinder.wallThicknessMm,
       topRimHeightMm: nextCylinder.topRimHeightMm,
-      bottomBandMm: nextCylinder.bottomSkirtMm,
-      bottomSkirtMm: nextCylinder.bottomSkirtMm,
+      bottomBandMm: nextCylinder.bottomSkirtHeightMm,
+      bottomSkirtMm: nextCylinder.bottomSkirtHeightMm,
+      bottomSkirtHeightMm: nextCylinder.bottomSkirtHeightMm,
+      printableHeightMm: nextCylinder.printableHeightMm,
+      minDeadSpaceDeg: nextCylinder.minDeadSpaceDeg,
+      maxDeadSpaceDeg: nextCylinder.maxDeadSpaceDeg,
       baseDiameterMm: nextCylinder.baseDiameterMm,
       baseHeightMm: nextCylinder.baseHeightMm,
       baseBevelMm: nextCylinder.baseBevelMm,
@@ -967,17 +1083,35 @@ export function resolveStudioDisplayConfig(remoteDoc) {
     }),
   });
 
-  // ---- 5. Wrap limits ----
+  // ---- 5. Wrap limits (lamp-1 bounded strictly by Suite's [360 - maxDeadSpaceDeg, 360 - minDeadSpaceDeg]) ----
+  const derivedLamp1Min = Number((360 - maxDeadSpaceDeg).toFixed(4));
+  const derivedLamp1Max = Number((360 - minDeadSpaceDeg).toFixed(4));
   const nextWrap = {
-    lamp1: { ...defaultStudioDisplayConfig.wrapLimits.lamp1 },
+    lamp1: {
+      ...defaultStudioDisplayConfig.wrapLimits.lamp1,
+      minDeg: derivedLamp1Min,
+      maxDeg: derivedLamp1Max,
+    },
     lamp2: { ...defaultStudioDisplayConfig.wrapLimits.lamp2 },
   };
   if (remoteDoc.wrapLimits?.lamp1 && typeof remoteDoc.wrapLimits.lamp1 === 'object') {
-    const minDeg = pickFiniteNumber([remoteDoc.wrapLimits.lamp1.minDeg], 30, 339, null);
-    const maxDeg = pickFiniteNumber([remoteDoc.wrapLimits.lamp1.maxDeg], 31, 340, null);
-    if (minDeg !== null && maxDeg !== null && minDeg < maxDeg) {
-      nextWrap.lamp1.minDeg = minDeg;
-      nextWrap.lamp1.maxDeg = maxDeg;
+    const rWrapL1 = remoteDoc.wrapLimits.lamp1;
+    const isLegacyPreParityWrap =
+      rCyl.minDeadSpaceDeg === undefined &&
+      rCyl.maxDeadSpaceDeg === undefined &&
+      Number(rWrapL1.minDeg) === 55 &&
+      Number(rWrapL1.maxDeg) === 300;
+    if (!isLegacyPreParityWrap) {
+      const minDeg = pickFiniteNumber([rWrapL1.minDeg], 10, 359, null);
+      const maxDeg = pickFiniteNumber([rWrapL1.maxDeg], 11, 360, null);
+      if (minDeg !== null && maxDeg !== null && minDeg < maxDeg) {
+        const clampedMin = Math.max(derivedLamp1Min, minDeg);
+        const clampedMax = Math.min(derivedLamp1Max, maxDeg);
+        if (clampedMin < clampedMax) {
+          nextWrap.lamp1.minDeg = clampedMin;
+          nextWrap.lamp1.maxDeg = clampedMax;
+        }
+      }
     }
   }
   if (remoteDoc.wrapLimits?.lamp2 && typeof remoteDoc.wrapLimits.lamp2 === 'object') {

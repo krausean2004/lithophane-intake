@@ -1,3 +1,4 @@
+import { isCaptionReserved } from '../engines/captionRenderer.js';
 import { getLamp2GapDegrees, getSlotWrapDeg, normalizeAngleDeg } from '../engines/cropPhysics.js';
 
 const SIZE = 224;
@@ -140,8 +141,9 @@ export function mountCustomLampDial(container, options) {
     if (!state || state.productId !== 'lamp-2') return;
     const s0 = state.slots[0];
     const s1 = state.slots[1];
-    const w0 = getSlotWrapDeg(s0);
-    const w1 = getSlotWrapDeg(s1);
+    const captionActive = isCaptionReserved(state.caption);
+    const w0 = getSlotWrapDeg(s0, undefined, captionActive);
+    const w1 = getSlotWrapDeg(s1, undefined, captionActive);
 
     arc0?.setAttribute('d', buildTopDownArcPath(CX, CY, RING_R, s0.angleDeg, w0));
     arc1?.setAttribute('d', buildTopDownArcPath(CX, CY, RING_R, s1.angleDeg, w1));
@@ -153,7 +155,7 @@ export function mountCustomLampDial(container, options) {
     knob0?.classList.toggle('is-active', state.activeSlot === 0);
     knob1?.classList.toggle('is-active', state.activeSlot === 1);
 
-    const { nearGapDeg } = getLamp2GapDegrees(s0, s1);
+    const { nearGapDeg } = getLamp2GapDegrees(s0, s1, undefined, captionActive);
     const roundedGap = Math.max(8, Math.round(nearGapDeg));
     if (gapEl) {
       gapEl.textContent = `${roundedGap}° min gap`;

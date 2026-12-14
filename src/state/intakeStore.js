@@ -2,6 +2,11 @@ import { brandConfig } from '../config/brandConfig.js';
 import { getProductById, resolveProductIdFromStyleParam } from '../config/productCatalog.js';
 import { getStudioDisplayConfig } from '../config/studioDisplayConfig.js';
 import {
+  createDefaultCaption,
+  isCaptionReserved,
+  normalizeCaptionState,
+} from '../engines/captionRenderer.js';
+import {
   clampCropToWrapRange,
   clampLamp2AngleDeg,
   computeInitialCrop,
@@ -16,8 +21,13 @@ import {
 
 const ORDER_REF_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const ALLOWED_CHANNELS = ['messenger', 'email', 'sms'];
+const ALLOWED_REAR_WALL_MODES = ['diffused', 'solid'];
 const DEFAULT_SAMPLE_W = 1200;
 const DEFAULT_SAMPLE_H = 1500;
+
+function isCylinderProduct(productId) {
+  return productId === 'lamp-1' || productId === 'lamp-2';
+}
 
 /** Generate a readable 4-character reference ID prefixed with `KK-` (e.g., `KK-7M2Q`). */
 export function generateOrderRef() {
@@ -71,6 +81,79 @@ export function hasAllRequiredPhotos(state) {
     return Boolean(state.slots[0] && !state.slots[0].isSample && state.slots[1] && !state.slots[1].isSample);
   }
   return Boolean(state.slots[0] && !state.slots[0].isSample);
+}
+
+/**
+ * Resolve the effective rear-wall render mode for a cylinder lamp: uses the customer's
+ * explicit `rearWallChoice` once picked, falling back to `studioDisplayConfig.cylinder.rearWallMode`.
+ *
+ * @param {object} state
+ * @param {object} [config]
+ * @returns {'diffused' | 'solid'}
+ */
+export function getEffectiveRearWallMode(state, config = getStudioDisplayConfig()) {
+  if (ALLOWED_REAR_WALL_MODES.includes(state?.rearWallChoice)) {
+    return state.rearWallChoice;
+  }
+  return config?.cylinder?.rearWallMode === 'solid' ? 'solid' : 'diffused';
+}
+
+/**
+ * Return the first missing required choice in strict priority order:
+ *   Photo 1 -> Photo 2 (`lamp-2` only) -> Back of Your Lamp (`lamp-1` & `lamp-2` only).
+ * Returns `null` once every required choice is complete (caption is always optional).
+ *
+ * @param {object} state
+ * @returns {{ kind: 'photo-1' | 'photo-2' | 'rear-wall', targetSlot: 0 | 1, swingCamera: boolean, message: string } | null}
+ */
+export function getFirstMissingRequirement(state) {
+  if (!state || !Array.isArray(state.slots)) {
+    return {
+      kind: 'photo-1',
+      targetSlot: 0,
+      swingCamera: false,
+      message: 'Please upload your photo first so I can prepare your free preview.',
+    };
+  }
+  if (!state.slots[0] || state.slots[0].isSample) {
+    return {
+      kind: 'photo-1',
+      targetSlot: 0,
+      swingCamera: false,
+      message:
+        state.productId === 'lamp-2'
+          ? 'Please upload Photo 1 first to start building your 2-Photo Lamp.'
+          : 'Please upload your photo first so I can prepare your free preview.',
+    };
+  }
+  if (state.productId === 'lamp-2' && (!state.slots[1] || state.slots[1].isSample)) {
+    return {
+      kind: 'photo-2',
+      targetSlot: 1,
+      swingCamera: true,
+      message: 'Almost there! Your 2-Photo Lamp needs Photo 2 before sending for a preview.',
+    };
+  }
+  if (isCylinderProduct(state.productId) && !ALLOWED_REAR_WALL_MODES.includes(state.rearWallChoice)) {
+    return {
+      kind: 'rear-wall',
+      targetSlot: state.activeSlot === 1 ? 1 : 0,
+      swingCamera: false,
+      message: "One quick choice left: pick how you'd like the back of your lamp to glow.",
+    };
+  }
+  return null;
+}
+
+/**
+ * Returns true once Step 3 can unlock:
+ * - `frame-1`: Photo 1 uploaded
+ * - `lamp-1`: Photo 1 uploaded AND `rearWallChoice !== null`
+ * - `lamp-2`: Photo 1 uploaded, Photo 2 uploaded, AND `rearWallChoice !== null`
+ * Caption is always 100% optional.
+ */
+export function hasAllRequiredChoices(state) {
+  return getFirstMissingRequirement(state) === null;
 }
 
 /** Count customer-uploaded photos for the currently selected keepsake. */
@@ -157,6 +240,8 @@ function createInitialState(searchString) {
     orientationAutoDetected: true,
     activeSlot: 0,
     cyl2Mode,
+    rearWallChoice: null,
+    caption: createDefaultCaption(),
     hasSpun3D: false,
     lamp2PromptedSlot2: false,
     slots,
@@ -221,6 +306,7 @@ export function createIntakeStore(searchString) {
   function applyProductLayout(nextProductId, options = {}) {
     const config = getStudioDisplayConfig();
     const { preserveCrop = true } = options;
+    const captionActive = isCaptionReserved(state.caption);
     const product = getProductById(nextProductId);
     let orientation = state.orientation;
     let orientationAutoDetected = state.orientationAutoDetected;
@@ -236,7 +322,7 @@ export function createIntakeStore(searchString) {
         orientation = 'portrait';
         orientationAutoDetected = true;
       }
-      const targetAspect = getPlaqueAspectRatio(orientation, config);
+      const targetAspect = getPlaqueAspectRatio(orientation, config, captionActive);
       s0.angleDeg = 0;
       s0.crop = fitLockedAspectCrop(
         s0.naturalWidth,
@@ -254,15 +340,17 @@ export function createIntakeStore(searchString) {
     }
 
     if (product.id === 'lamp-1') {
-      const { minDeg, maxDeg } = config.wrapLimits.lamp1;
+      const { minDeg, maxDeg } = getSlotWrapBounds('lamp-1', 0, null, config, captionActive);
       s0.angleDeg = 0;
       s0.crop =
         preserveCrop && !s0.isSample
-          ? clampCropToWrapRange(s0.crop, s0.naturalWidth, s0.naturalHeight, minDeg, maxDeg, config)
+          ? clampCropToWrapRange(s0.crop, s0.naturalWidth, s0.naturalHeight, minDeg, maxDeg, config, captionActive)
           : computeInitialCrop({
               naturalWidth: s0.naturalWidth,
               naturalHeight: s0.naturalHeight,
               productId: 'lamp-1',
+              config,
+              captionActive,
             });
       return {
         orientation: 'portrait',
@@ -286,6 +374,8 @@ export function createIntakeStore(searchString) {
         naturalWidth: s0.naturalWidth,
         naturalHeight: s0.naturalHeight,
         productId: 'lamp-2',
+        config,
+        captionActive,
       });
     }
     if (!preserveCrop || s1.isSample) {
@@ -293,10 +383,16 @@ export function createIntakeStore(searchString) {
         naturalWidth: s1.naturalWidth,
         naturalHeight: s1.naturalHeight,
         productId: 'lamp-2',
+        config,
+        captionActive,
       });
     }
 
-    const balanced = enforceLamp2NonOverlapCrops([s0, s1], { mode: 'balanced', config });
+    const balanced = enforceLamp2NonOverlapCrops([s0, s1], {
+      mode: 'balanced',
+      config,
+      captionActive,
+    });
     return {
       orientation: 'portrait',
       orientationAutoDetected: true,
@@ -304,6 +400,38 @@ export function createIntakeStore(searchString) {
       lamp2PromptedSlot2: false,
       slots: balanced,
     };
+  }
+
+  function refitSlotsForCaption(currentState, nextCaptionActive) {
+    const config = getStudioDisplayConfig();
+    const s0 = { ...currentState.slots[0] };
+    const s1 = { ...currentState.slots[1] };
+
+    if (currentState.productId === 'frame-1') {
+      const targetAspect = getPlaqueAspectRatio(currentState.orientation, config, nextCaptionActive);
+      s0.crop = fitLockedAspectCrop(s0.naturalWidth, s0.naturalHeight, targetAspect, s0.crop);
+      return [s0, s1];
+    }
+
+    if (currentState.productId === 'lamp-1') {
+      const { minDeg, maxDeg } = getSlotWrapBounds('lamp-1', 0, null, config, nextCaptionActive);
+      s0.crop = clampCropToWrapRange(
+        s0.crop,
+        s0.naturalWidth,
+        s0.naturalHeight,
+        minDeg,
+        maxDeg,
+        config,
+        nextCaptionActive
+      );
+      return [s0, s1];
+    }
+
+    return enforceLamp2NonOverlapCrops([s0, s1], {
+      mode: 'balanced',
+      config,
+      captionActive: nextCaptionActive,
+    });
   }
 
   return {
@@ -320,6 +448,14 @@ export function createIntakeStore(searchString) {
       return hasAllRequiredPhotos(state);
     },
 
+    hasAllRequiredChoices() {
+      return hasAllRequiredChoices(state);
+    },
+
+    getFirstMissingRequirement() {
+      return getFirstMissingRequirement(state);
+    },
+
     getUploadedPhotoCount() {
       return getUploadedPhotoCount(state);
     },
@@ -333,6 +469,7 @@ export function createIntakeStore(searchString) {
         slot: state.slots[slotIdx],
         productId: state.productId,
         orientation: state.orientation,
+        captionActive: isCaptionReserved(state.caption),
       });
     },
 
@@ -345,6 +482,7 @@ export function createIntakeStore(searchString) {
 
       const nw = Math.max(1, Number(asset.naturalWidth) || DEFAULT_SAMPLE_W);
       const nh = Math.max(1, Number(asset.naturalHeight) || DEFAULT_SAMPLE_H);
+      const captionActive = isCaptionReserved(state.caption);
       const nextSlots = state.slots.map((s) => ({ ...s }));
       nextSlots[idx] = {
         ...cur,
@@ -358,12 +496,13 @@ export function createIntakeStore(searchString) {
           productId: state.productId,
           orientation: state.orientation,
           maxWrapDeg: state.productId === 'lamp-2' && state.cyl2Mode === 'front' ? 108 : null,
+          captionActive,
         }),
       };
 
       const finalSlots =
         state.productId === 'lamp-2'
-          ? enforceLamp2NonOverlapCrops(nextSlots, { mode: 'balanced' })
+          ? enforceLamp2NonOverlapCrops(nextSlots, { mode: 'balanced', captionActive })
           : nextSlots;
 
       state = { ...state, slots: finalSlots };
@@ -377,7 +516,8 @@ export function createIntakeStore(searchString) {
       const nextActiveStep =
         options.openStep !== undefined
           ? options.openStep
-          : state.activeStep === 3 && !hasAllRequiredPhotos({ ...state, productId: product.id, slots: layout.slots })
+          : state.activeStep === 3 &&
+              !hasAllRequiredChoices({ ...state, productId: product.id, slots: layout.slots })
             ? 2
             : state.activeStep;
 
@@ -399,40 +539,42 @@ export function createIntakeStore(searchString) {
       emit('product', { changed, productId: product.id });
     },
 
-    setActiveStep(step) {
+    setActiveStep(step, options = {}) {
       const target = step === 3 ? 3 : step === 2 ? 2 : 1;
-      if (target === 3 && !hasAllRequiredPhotos(state)) {
-        const missingMsg =
-          state.productId === 'lamp-2'
-            ? !state.slots[0].isSample
-              ? 'Almost there! Your 2-Photo Lamp needs Photo 2 before sending for a preview.'
-              : 'Please upload both photos for your 2-Photo Lamp before sending for a preview.'
-            : 'Please upload your photo first so I can prepare your free preview.';
-
-        const nextSlot =
-          state.productId === 'lamp-2' && !state.slots[0].isSample && state.slots[1].isSample ? 1 : 0;
-        const prompt2 = state.productId === 'lamp-2' && nextSlot === 1;
-
-        state = {
-          ...state,
-          activeStep: 2,
-          maxReachedStep: Math.max(state.maxReachedStep, 2),
-          activeSlot: nextSlot,
-          lamp2PromptedSlot2: prompt2,
-          reminderMessage: missingMsg,
-          pulseUploadToken: state.pulseUploadToken + 1,
-        };
-        emit('reminder', { targetSlot: nextSlot, swingCamera: prompt2 });
-        return false;
+      if (target === 3) {
+        const missing = getFirstMissingRequirement(state);
+        if (missing) {
+          const isPhotoMissing = missing.kind === 'photo-1' || missing.kind === 'photo-2';
+          const prompt2 = state.productId === 'lamp-2' && missing.kind === 'photo-2';
+          state = {
+            ...state,
+            activeStep: 2,
+            maxReachedStep: Math.max(state.maxReachedStep, 2),
+            activeSlot: isPhotoMissing ? missing.targetSlot : state.activeSlot,
+            lamp2PromptedSlot2: isPhotoMissing ? prompt2 : state.lamp2PromptedSlot2,
+            reminderMessage: missing.message,
+            pulseUploadToken: isPhotoMissing ? state.pulseUploadToken + 1 : state.pulseUploadToken,
+          };
+          emit('reminder', {
+            target: missing.kind,
+            targetSlot: missing.targetSlot,
+            swingCamera: missing.swingCamera,
+            message: missing.message,
+          });
+          return false;
+        }
       }
 
+      const spotlightUpload1 = Boolean(
+        target === 2 && options.spotlightMissing && state.slots[0]?.isSample
+      );
       state = {
         ...state,
         activeStep: target,
         maxReachedStep: Math.max(state.maxReachedStep, target),
         reminderMessage: '',
       };
-      emit('step', { step: target });
+      emit('step', { step: target, spotlightUpload1 });
       return true;
     },
 
@@ -494,6 +636,7 @@ export function createIntakeStore(searchString) {
 
       const nextSlots = state.slots.map((s) => ({ ...s }));
       const config = getStudioDisplayConfig();
+      const captionActive = isCaptionReserved(state.caption);
       const maxWrapForNew =
         state.productId === 'lamp-2'
           ? state.cyl2Mode === 'front'
@@ -517,6 +660,7 @@ export function createIntakeStore(searchString) {
           orientation,
           maxWrapDeg: maxWrapForNew,
           config,
+          captionActive,
         }),
       };
 
@@ -526,6 +670,7 @@ export function createIntakeStore(searchString) {
               mode: !nextSlots[0].isSample && !nextSlots[1].isSample ? 'clamp-priority' : 'balanced',
               prioritySlot: idx,
               config,
+              captionActive,
             })
           : nextSlots;
 
@@ -555,10 +700,11 @@ export function createIntakeStore(searchString) {
       if (!cur) return;
 
       const config = getStudioDisplayConfig();
+      const captionActive = isCaptionReserved(state.caption);
       let nextCrop = sanitizeNormalizedCrop(rawCrop);
 
       if (state.productId === 'frame-1') {
-        const aspect = getPlaqueAspectRatio(state.orientation, config);
+        const aspect = getPlaqueAspectRatio(state.orientation, config, captionActive);
         // Preserve exact locked aspect ratio
         const wPx = nextCrop.w * cur.naturalWidth;
         const hPx = nextCrop.h * cur.naturalHeight;
@@ -566,14 +712,15 @@ export function createIntakeStore(searchString) {
           nextCrop = fitLockedAspectCrop(cur.naturalWidth, cur.naturalHeight, aspect, nextCrop);
         }
       } else {
-        const bounds = getSlotWrapBounds(state.productId, idx, state.slots, config);
+        const bounds = getSlotWrapBounds(state.productId, idx, state.slots, config, captionActive);
         nextCrop = clampCropToWrapRange(
           nextCrop,
           cur.naturalWidth,
           cur.naturalHeight,
           bounds.minDeg,
           bounds.maxDeg,
-          config
+          config,
+          captionActive
         );
       }
 
@@ -588,9 +735,10 @@ export function createIntakeStore(searchString) {
       if (!cur) return;
 
       const config = getStudioDisplayConfig();
+      const captionActive = isCaptionReserved(state.caption);
       let maxWrap = null;
       if (state.productId === 'lamp-2') {
-        const bounds = getSlotWrapBounds('lamp-2', idx, state.slots, config);
+        const bounds = getSlotWrapBounds('lamp-2', idx, state.slots, config, captionActive);
         maxWrap = bounds.maxDeg;
       }
 
@@ -601,6 +749,7 @@ export function createIntakeStore(searchString) {
         orientation: state.orientation,
         maxWrapDeg: maxWrap,
         config,
+        captionActive,
       });
 
       const nextSlots = state.slots.map((s, i) => (i === idx ? { ...s, crop: freshCrop } : s));
@@ -615,7 +764,7 @@ export function createIntakeStore(searchString) {
       const nextCrop = fitLockedAspectCrop(
         s0.naturalWidth,
         s0.naturalHeight,
-        getPlaqueAspectRatio(orientation)
+        getPlaqueAspectRatio(orientation, undefined, isCaptionReserved(state.caption))
       );
 
       state = {
@@ -641,7 +790,10 @@ export function createIntakeStore(searchString) {
         ...s,
         angleDeg: i === 0 ? a0 : a1,
       }));
-      const balanced = enforceLamp2NonOverlapCrops(updated, { mode: 'balanced' });
+      const balanced = enforceLamp2NonOverlapCrops(updated, {
+        mode: 'balanced',
+        captionActive: isCaptionReserved(state.caption),
+      });
 
       state = {
         ...state,
@@ -654,7 +806,13 @@ export function createIntakeStore(searchString) {
     setSlotAngle(slotIdx, candidateDeg) {
       if (state.productId !== 'lamp-2') return;
       const idx = slotIdx === 1 ? 1 : 0;
-      const clampedDeg = clampLamp2AngleDeg(idx, candidateDeg, state.slots);
+      const clampedDeg = clampLamp2AngleDeg(
+        idx,
+        candidateDeg,
+        state.slots,
+        undefined,
+        isCaptionReserved(state.caption)
+      );
       const nextSlots = state.slots.map((s, i) => (i === idx ? { ...s, angleDeg: clampedDeg } : s));
       state = {
         ...state,
@@ -662,6 +820,47 @@ export function createIntakeStore(searchString) {
         slots: nextSlots,
       };
       emit('angle', { slotIdx: idx, angleDeg: clampedDeg });
+    },
+
+    /** Explicit buyer choice for the unprinted cylinder lamp back wall (`"diffused"` or `"solid"`). */
+    setRearWallChoice(choice) {
+      if (!ALLOWED_REAR_WALL_MODES.includes(choice)) return false;
+      state = {
+        ...state,
+        rearWallChoice: choice,
+        reminderMessage: '',
+        isRevision: state.hasSubmittedOnce ? true : state.isRevision,
+        submitted: false,
+        submitError: '',
+      };
+      emit('rear-wall', { mode: choice, swingCamera: isCylinderProduct(state.productId) });
+      return true;
+    },
+
+    /** Update optional glowing caption settings; re-clamps crops cleanly whenever `enabled` toggles. */
+    setCaption(patch) {
+      if (!patch || typeof patch !== 'object') return;
+      const prevCaption = state.caption;
+      const nextCaption = normalizeCaptionState({ ...prevCaption, ...patch });
+      const prevReserved = isCaptionReserved(prevCaption);
+      const nextReserved = isCaptionReserved(nextCaption);
+      const nextSlots =
+        prevReserved !== nextReserved ? refitSlotsForCaption(state, nextReserved) : state.slots;
+
+      state = {
+        ...state,
+        caption: nextCaption,
+        slots: nextSlots,
+        isRevision: state.hasSubmittedOnce ? true : state.isRevision,
+        submitted: false,
+        submitError: '',
+      };
+
+      if (prevReserved !== nextReserved) {
+        emit('caption-toggle', { enabled: nextCaption.enabled, caption: nextCaption });
+      } else {
+        emit('caption', { keys: Object.keys(patch), caption: nextCaption });
+      }
     },
 
     markSpun3D() {
@@ -676,19 +875,25 @@ export function createIntakeStore(searchString) {
         patch.contactChannel && ALLOWED_CHANNELS.includes(patch.contactChannel)
           ? patch.contactChannel
           : prev.contactChannel;
+      const channelChanged = nextChannel !== prev.contactChannel;
+      const nextContactValue =
+        patch.contactValue !== undefined
+          ? String(patch.contactValue).slice(0, 160)
+          : channelChanged
+            ? ''
+            : prev.contactValue;
 
       state = {
         ...state,
         customer: {
           firstName: patch.firstName !== undefined ? String(patch.firstName).slice(0, 80) : prev.firstName,
           contactChannel: nextChannel,
-          contactValue:
-            patch.contactValue !== undefined ? String(patch.contactValue).slice(0, 160) : prev.contactValue,
+          contactValue: nextContactValue,
           notes: patch.notes !== undefined ? String(patch.notes).slice(0, 1000) : prev.notes,
         },
         submitError: '',
       };
-      emit('customer', { keys: Object.keys(patch) });
+      emit('customer', { keys: Object.keys(patch), channelChanged });
     },
 
     setSubmitting(submitting, progress = 0, statusMessage = '') {

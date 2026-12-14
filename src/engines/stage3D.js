@@ -1,21 +1,153 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
   getStudioDisplayConfig,
   hexToInt,
+  hexToRgb,
   resolveStudioDisplayConfig,
 } from '../config/studioDisplayConfig.js';
 import { clamp, normalizeAngleDeg } from './cropPhysics.js';
-import { createLitTextureEngine, rebuildOpticalLut } from './litTextureEngine.js';
+import {
+  computeBeerLambertLinear,
+  createLitTextureEngine,
+  rebuildOpticalLut,
+  resolveEffectiveCylinderConfig,
+} from './litTextureEngine.js';
 
 const DEG2RAD = Math.PI / 180;
 const MM_TO_UNIT = 0.01; // 100 mm = 1.0 world unit
+const TOP_RIM_MODEL_URL = '/models/top-rim.gltf';
+const TOP_RIM_DESIGN_DIAMETER_MM = 90;
 
 function rgbToHexInt(rgb) {
   const r = clamp(Math.round(rgb[0] || 0), 0, 255);
   const g = clamp(Math.round(rgb[1] || 0), 0, 255);
   const b = clamp(Math.round(rgb[2] || 0), 0, 255);
   return (r << 16) | (g << 8) | b;
+}
+
+function srgbHexToLinearVec3(hex, fallbackHex = '#ebe8e3') {
+  const [r, g, b] = hexToRgb(hex, hexToRgb(fallbackHex, [235, 232, 227]));
+  const toLin = (byte) => {
+    const c = clamp(byte / 255, 0, 1);
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return new THREE.Vector3(toLin(r), toLin(g), toLin(b));
+}
+
+/**
+ * Custom cylinder shell shader that keeps backlit photo, caption, and `"diffused"` regions
+ * 100% bit-identical to unlit CPU-baked Beer-Lambert 4000K sRGB (`solidMask == 0`), while
+ * shading ONLY unlit thick `"solid"` (Photo Spotlight) matte-white PLA zones (`solidMask == 1`)
+ * with realistic 3D exterior studio room light so the back clearly reads as matte off-white PLA
+ * contrasting against the dark charcoal base and Top Rim.
+ */
+function createCylinderShellMaterial({ map, solidMaskMap, forceSolid = false, optics }) {
+  const plaAlbedo = srgbHexToLinearVec3(optics?.filamentHex, '#ebe8e3');
+  const bleedLin = computeBeerLambertLinear(3.8, optics);
+  return new THREE.ShaderMaterial({
+    toneMapped: false,
+    uniforms: {
+      uMap: { value: map },
+      uSolidMask: { value: solidMaskMap },
+      uForceSolid: { value: forceSolid ? 1.0 : 0.0 },
+      uPlaAlbedo: { value: plaAlbedo },
+      uInternalBleed: { value: new THREE.Vector3(bleedLin[0], bleedLin[1], bleedLin[2]) },
+      uExposure: { value: Number(optics?.toneMappingExposure) || 1.04 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vWorldNormal;
+      varying vec3 vWorldPos;
+      void main() {
+        vUv = uv;
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uMap;
+      uniform sampler2D uSolidMask;
+      uniform float uForceSolid;
+      uniform vec3 uPlaAlbedo;
+      uniform vec3 uInternalBleed;
+      uniform float uExposure;
+
+      varying vec2 vUv;
+      varying vec3 vWorldNormal;
+      varying vec3 vWorldPos;
+
+      vec3 applyStephenHillACES(vec3 color, float exposure) {
+        vec3 c = max(color, vec3(0.0)) * (exposure / 0.6);
+        vec3 ix = vec3(
+          0.59719 * c.r + 0.35458 * c.g + 0.04823 * c.b,
+          0.07600 * c.r + 0.90834 * c.g + 0.01566 * c.b,
+          0.02840 * c.r + 0.13383 * c.g + 0.83777 * c.b
+        );
+        vec3 rx = (ix * (ix + 0.0245786) - 0.000090537)
+                / (ix * (0.983729 * ix + 0.4329510) + 0.238081);
+        return clamp(vec3(
+          1.60475 * rx.r - 0.53108 * rx.g - 0.07367 * rx.b,
+         -0.10208 * rx.r + 1.10813 * rx.g - 0.00605 * rx.b,
+         -0.00327 * rx.r - 0.07276 * rx.g + 1.07602 * rx.b
+        ), 0.0, 1.0);
+      }
+
+      void main() {
+        vec3 bakedLinear = texture2D(uMap, vUv).rgb;
+        float solidMask = uForceSolid > 0.5 ? 1.0 : texture2D(uSolidMask, vUv).r;
+
+        if (solidMask <= 0.001) {
+          gl_FragColor = vec4(bakedLinear, 1.0);
+          #include <colorspace_fragment>
+          return;
+        }
+
+        vec3 N = normalize(vWorldNormal);
+        vec3 V = normalize(cameraPosition - vWorldPos);
+
+        // Studio room lighting for unlit thick matte white PLA (subtle 3D cylindrical modeling)
+        vec3 keyDir = normalize(vec3(1.35, 2.1, 1.75));
+        vec3 camSoftbox = normalize(vec3(V.x * 0.84 - V.z * 0.40, 0.56, V.z * 0.84 + V.x * 0.40));
+        vec3 fillBack = normalize(vec3(-V.x * 0.45 + V.z * 0.72, 0.35, -V.z * 0.45 - V.x * 0.72));
+
+        float nDotSoft = clamp(dot(N, camSoftbox), 0.0, 1.0);
+        float wKey = clamp((dot(N, keyDir) + 0.32) / 1.32, 0.0, 1.0);
+        float wFill = clamp((dot(N, fillBack) + 0.35) / 1.35, 0.0, 1.0);
+        float hemi = 0.5 + 0.5 * N.y;
+
+        // Broad matte PLA dielectric sheen (roughness ~0.78)
+        vec3 H = normalize(camSoftbox + V);
+        float spec = pow(clamp(dot(N, H), 0.0, 1.0), 14.0) * 0.026;
+        float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 3.4) * 0.016;
+
+        // Gentle contact AO where white PLA seats into the dark charcoal puck base & Top Rim
+        float aoBot = uForceSolid > 0.5
+          ? mix(0.80, 0.91, smoothstep(0.0, 1.0, vUv.y))
+          : mix(0.81, 1.0, smoothstep(0.0, 0.075, vUv.y));
+        float aoTop = uForceSolid > 0.5
+          ? 1.0
+          : mix(0.85, 1.0, smoothstep(1.0, 0.94, vUv.y));
+        float microGrain = 1.0 + sin(vUv.y * 440.0) * 0.005;
+        float ao = aoBot * aoTop * microGrain;
+
+        // Exterior room-light diffuse off Jade White / warm ivory matte PLA + near-zero internal bleed
+        vec3 amb = mix(vec3(0.075, 0.073, 0.070), vec3(0.145, 0.142, 0.136), hemi);
+        vec3 diff = pow(nDotSoft, 1.1) * 0.195 * vec3(1.0, 0.985, 0.95)
+                  + wKey * 0.042 * vec3(1.0, 0.97, 0.92)
+                  + wFill * 0.048 * vec3(0.96, 0.95, 0.93);
+
+        vec3 solidRad = (uPlaAlbedo * (amb + diff) + vec3(spec + fresnel)) * ao + uInternalBleed;
+        vec3 solidToneMapped = applyStephenHillACES(solidRad, uExposure);
+
+        gl_FragColor = vec4(mix(bakedLinear, solidToneMapped, solidMask), 1.0);
+        #include <colorspace_fragment>
+      }
+    `,
+  });
 }
 
 function createRadialGlowTexture(innerRgba, midRgba, outerRgba, size = 256) {
@@ -231,7 +363,8 @@ function getCylinderDimKey(cfg) {
     c.heightMm,
     c.wallThicknessMm,
     c.topRimHeightMm,
-    c.bottomSkirtMm,
+    c.bottomSkirtHeightMm ?? c.bottomSkirtMm,
+    c.printableHeightMm,
     c.baseDiameterMm,
     c.baseHeightMm,
     c.baseBevelMm,
@@ -449,8 +582,10 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
     refreshDisplayConfig(state) {
       applyStudioDisplayConfig(getStudioDisplayConfig(), state);
     },
+    redraw: draw,
     dispose() {
       ro.disconnect();
+      if (typeof texEngine.dispose === 'function') texEngine.dispose();
     },
   };
 }
@@ -473,9 +608,22 @@ function createFallback2DStage(hostEl, texEngine, onFirstOrbit) {
  * @param {{ onFirstOrbit?: () => void }} [options]
  */
 export function createStage3D(hostEl, options = {}) {
-  const { onFirstOrbit } = options;
+  const { onFirstOrbit, onFontsReady } = options;
   let activeStageConfig = getStudioDisplayConfig();
-  const texEngine = createLitTextureEngine();
+  let appliedRearWallMode = activeStageConfig.cylinder.rearWallMode;
+  let rafId = 0;
+  let disposed = false;
+  let onTexFontsReady = () => {};
+  const texEngine = createLitTextureEngine({
+    onFontsReady: (kind) => onTexFontsReady(kind),
+  });
+
+  function getEffectiveConfigForState(state, baseCfg = activeStageConfig) {
+    if (state && state.productId !== 'frame-1') {
+      return resolveEffectiveCylinderConfig(baseCfg, state.rearWallChoice);
+    }
+    return baseCfg;
+  }
 
   let renderer;
   try {
@@ -485,7 +633,12 @@ export function createStage3D(hostEl, options = {}) {
       powerPreference: 'high-performance',
     });
   } catch {
-    return createFallback2DStage(hostEl, texEngine, onFirstOrbit);
+    const fallbackStage = createFallback2DStage(hostEl, texEngine, onFirstOrbit);
+    onTexFontsReady = (kind) => {
+      fallbackStage.redraw();
+      if (typeof onFontsReady === 'function') onFontsReady(kind);
+    };
+    return fallbackStage;
   }
 
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -573,11 +726,27 @@ export function createStage3D(hostEl, options = {}) {
   cylTexture.wrapT = THREE.ClampToEdgeWrapping;
   cylTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 1);
 
+  const cylSolidMaskTex = new THREE.CanvasTexture(texEngine.cylSolidMaskCanvas);
+  cylSolidMaskTex.colorSpace = THREE.NoColorSpace;
+  cylSolidMaskTex.wrapS = THREE.RepeatWrapping;
+  cylSolidMaskTex.wrapT = THREE.ClampToEdgeWrapping;
+
   let plaqueTexture = new THREE.CanvasTexture(texEngine.plaqueCanvas);
   plaqueTexture.colorSpace = THREE.SRGBColorSpace;
   plaqueTexture.wrapS = THREE.ClampToEdgeWrapping;
   plaqueTexture.wrapT = THREE.ClampToEdgeWrapping;
   plaqueTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy() || 1);
+
+  onTexFontsReady = (kind) => {
+    if (disposed) return;
+    if (kind === 'cylinder') {
+      cylTexture.needsUpdate = true;
+      cylSolidMaskTex.needsUpdate = true;
+    } else if (kind === 'plaque') {
+      plaqueTexture.needsUpdate = true;
+    }
+    if (typeof onFontsReady === 'function') onFontsReady(kind);
+  };
 
   // Subtle tabletop plane & warm 4000K light spill disc
   const tableGroup = new THREE.Group();
@@ -639,10 +808,20 @@ export function createStage3D(hostEl, options = {}) {
   // ---------------------------------------------------------------------------
   // Shared Cylinder Lamp Materials (kept alive across geometry-only rebuilds)
   // ---------------------------------------------------------------------------
-  // Unlit + toneMapped: false eliminates double-lighting & double ACES tone-mapping
-  const outerShellMat = new THREE.MeshBasicMaterial({
+  // Backlit photos & diffused walls stay unlit (toneMapped: false) for 1:1 Beer-Lambert parity,
+  // while solid rear-wall zones (`cylSolidMaskTex == 1`) shade in 3D room light as matte white PLA.
+  const outerShellMat = createCylinderShellMaterial({
     map: cylTexture,
-    toneMapped: false,
+    solidMaskMap: cylSolidMaskTex,
+    forceSolid: false,
+    optics: activeStageConfig.optics,
+  });
+
+  const bottomSkirtSolidMat = createCylinderShellMaterial({
+    map: cylTexture,
+    solidMaskMap: cylSolidMaskTex,
+    forceSolid: true,
+    optics: activeStageConfig.optics,
   });
 
   const initialOptical = rebuildOpticalLut(activeStageConfig);
@@ -665,6 +844,17 @@ export function createStage3D(hostEl, options = {}) {
     roughness: 0.52,
     metalness: 0.0,
     envMapIntensity: 0.45,
+  });
+
+  // Matte dark charcoal finish for the loaded `Top Rim.gltf` collar (matches puck base)
+  const gltfTopRimMat = new THREE.MeshStandardMaterial({
+    color: hexToInt(activeStageConfig.cylinder.topRimColorHex, 0x22252b),
+    roughness: activeStageConfig.cylinder.topRimRoughness,
+    metalness: activeStageConfig.cylinder.topRimMetalness,
+    envMapIntensity: 0.72,
+    bumpMap: matteGrainTex,
+    bumpScale: 0.00045,
+    side: THREE.DoubleSide,
   });
 
   const bottomSkirtMat = new THREE.MeshBasicMaterial({
@@ -699,12 +889,76 @@ export function createStage3D(hostEl, options = {}) {
   // ---------------------------------------------------------------------------
   const cylGroup = new THREE.Group();
   scene.add(cylGroup);
+
+  // Separate procedural meshes from the loaded GLTF Top Rim so rebuilds never destroy the GLTF
+  const cylProceduralGroup = new THREE.Group();
+  const cylTopRimGroup = new THREE.Group();
+  const topRimPivot = new THREE.Group();
+  cylTopRimGroup.add(topRimPivot);
+  cylGroup.add(cylProceduralGroup);
+  cylGroup.add(cylTopRimGroup);
+
   let builtCylDimKey = null;
   let cylFloorY = -0.79;
   let cylBaseScale = 1;
+  let cylWallDiameterUnit = 0.9;
+  let cylWallHeightUnit = 1.4;
+  let cylWallTopY = 0.78;
+  let fallbackTopRimMesh = null;
+  let bottomSkirtMesh = null;
+  let topRimLoaded = false;
+  let topRimModel = null;
+
+  /**
+   * Orient `Top Rim.gltf` flat in the XZ plane (CAD Z-up -> Three.js Y-up), uniformly scale
+   * from this cylinder wall's exact `mmToScene` ratio, center on `(x=0, z=0)`, and seat flush
+   * on `cylWallTopY + topRimSeatOffsetMm * mmToScene`.
+   */
+  function layoutTopRimGltf(liveCfg) {
+    if (!topRimLoaded || !topRimModel) return;
+    const c = liveCfg.cylinder;
+    const mmToScene = cylWallDiameterUnit / Math.max(1, c.diameterMm);
+
+    topRimPivot.position.set(0, 0, 0);
+    topRimPivot.rotation.set(0, 0, 0);
+    topRimPivot.scale.set(1, 1, 1);
+    topRimModel.position.set(0, 0, 0);
+    topRimModel.rotation.set(-Math.PI / 2, 0, 0);
+    topRimModel.scale.set(1, 1, 1);
+    topRimPivot.updateMatrixWorld(true);
+
+    const rawBox = new THREE.Box3().setFromObject(topRimPivot);
+    if (rawBox.isEmpty()) return;
+    const rawSize = rawBox.getSize(new THREE.Vector3());
+    const rawOuterDiameter = Math.max(rawSize.x, rawSize.z);
+    if (!Number.isFinite(rawOuterDiameter) || rawOuterDiameter <= 0) return;
+
+    // Onshape glTF exports in meters (~0.0923 m = 92.3 mm); guard mm exports (~92.3) automatically
+    const rawUnitToMm = rawOuterDiameter < 1.0 ? 1000 : 1;
+    const diamRatio = c.diameterMm / TOP_RIM_DESIGN_DIAMETER_MM;
+    const uniformScale = rawUnitToMm * mmToScene * diamRatio;
+
+    topRimPivot.scale.setScalar(uniformScale);
+    topRimPivot.updateMatrixWorld(true);
+
+    const scaledBox = new THREE.Box3().setFromObject(topRimPivot);
+    const centerX = (scaledBox.min.x + scaledBox.max.x) * 0.5;
+    const centerZ = (scaledBox.min.z + scaledBox.max.z) * 0.5;
+    const seatY = cylWallTopY + c.topRimSeatOffsetMm * mmToScene;
+
+    topRimPivot.position.set(-centerX, seatY - scaledBox.min.y, -centerZ);
+    topRimPivot.updateMatrixWorld(true);
+
+    cylTopRimGroup.visible = Boolean(c.topRimEnabled);
+    if (fallbackTopRimMesh) {
+      fallbackTopRimMesh.visible = false;
+    }
+  }
 
   function buildCylinderMesh(liveCfg) {
-    disposeGroupGeometries(cylGroup);
+    disposeGroupGeometries(cylProceduralGroup);
+    fallbackTopRimMesh = null;
+    bottomSkirtMesh = null;
     builtCylDimKey = getCylinderDimKey(liveCfg);
 
     const c = liveCfg.cylinder;
@@ -719,6 +973,9 @@ export function createStage3D(hostEl, options = {}) {
     cylFloorY = -(cylH + baseH) / 2;
     const shellCenterY = cylFloorY + baseH + cylH / 2 - Math.min(0.01, baseH * 0.1);
     cylBaseScale = clamp(c.baseDiameterMm / 99, 0.65, 1.8);
+    cylWallDiameterUnit = cylR * 2;
+    cylWallHeightUnit = cylH;
+    cylWallTopY = shellCenterY + cylH / 2;
 
     // Outer backlit cylinder shell (`rotation.y = Math.PI` puts u=0.5 at world +Z Front 0°, u=0/1 at -Z Rear 180°)
     const outerShell = new THREE.Mesh(
@@ -728,7 +985,7 @@ export function createStage3D(hostEl, options = {}) {
     outerShell.rotation.y = Math.PI;
     outerShell.position.y = shellCenterY;
     outerShell.castShadow = true;
-    cylGroup.add(outerShell);
+    cylProceduralGroup.add(outerShell);
 
     // Inner luminous translucent wall visible when orbiting high to look into the open top
     const innerR = Math.max(0.05, cylR - wallT);
@@ -737,7 +994,7 @@ export function createStage3D(hostEl, options = {}) {
       innerShellMat
     );
     innerShell.position.y = shellCenterY;
-    cylGroup.add(innerShell);
+    cylProceduralGroup.add(innerShell);
 
     // Soft warm glowing inner diffuser disc at the bottom of the hollow cylinder
     const innerDiffuser = new THREE.Mesh(
@@ -746,11 +1003,10 @@ export function createStage3D(hostEl, options = {}) {
     );
     innerDiffuser.rotation.x = -Math.PI / 2;
     innerDiffuser.position.y = cylFloorY + baseH + 0.02;
-    cylGroup.add(innerDiffuser);
+    cylProceduralGroup.add(innerDiffuser);
 
-    // Continuous 360° glowing top rim bead reflecting `topRimHeightMm`
+    // Procedural torus fallback kept ONLY until `/models/top-rim.gltf` finishes loading
     if (c.topRimHeightMm > 0) {
-      const topRimY = shellCenterY + cylH / 2;
       const tubeR = Math.max(0.006, wallT * 0.56);
       const topRimRing = new THREE.Mesh(
         new THREE.TorusGeometry(cylR - wallT * 0.5, tubeR, 18, 112),
@@ -758,19 +1014,24 @@ export function createStage3D(hostEl, options = {}) {
       );
       topRimRing.rotation.x = Math.PI / 2;
       topRimRing.scale.z = clamp((c.topRimHeightMm * MM_TO_UNIT) / (tubeR * 2), 0.35, 3.5);
-      topRimRing.position.y = topRimY;
-      cylGroup.add(topRimRing);
+      topRimRing.position.y = cylWallTopY;
+      topRimRing.visible = !topRimLoaded && Boolean(c.topRimEnabled);
+      fallbackTopRimMesh = topRimRing;
+      cylProceduralGroup.add(topRimRing);
     }
 
-    // Subtle bottom skirt collar band right where the cylinder meets the puck base
-    if (c.bottomSkirtMm > 0) {
-      const skirtH = clamp(c.bottomSkirtMm * MM_TO_UNIT, 0.006, cylH * 0.16);
+    // Bottom unprinted skirt collar aligned strictly with `[0, bottomSkirtHeightMm]` of the shell
+    const bottomSkirtMm = Math.max(0, Number(c.bottomSkirtHeightMm ?? c.bottomSkirtMm ?? 0));
+    if (bottomSkirtMm > 0) {
+      const shellBottomY = shellCenterY - cylH / 2;
+      const skirtH = Math.min(bottomSkirtMm * MM_TO_UNIT, cylH * 0.45);
       const skirtMesh = new THREE.Mesh(
         new THREE.CylinderGeometry(cylR + 0.002, cylR + 0.003, skirtH, 96, 1, true),
-        bottomSkirtMat
+        appliedRearWallMode === 'solid' ? bottomSkirtSolidMat : bottomSkirtMat
       );
-      skirtMesh.position.y = cylFloorY + baseH + skirtH / 2 - 0.002;
-      cylGroup.add(skirtMesh);
+      skirtMesh.position.y = shellBottomY + skirtH / 2;
+      bottomSkirtMesh = skirtMesh;
+      cylProceduralGroup.add(skirtMesh);
     }
 
     // Matte chamfered puck base (LatheGeometry with strictly non-overlapping radii)
@@ -791,7 +1052,7 @@ export function createStage3D(hostEl, options = {}) {
     baseMesh.position.y = cylFloorY;
     baseMesh.castShadow = true;
     baseMesh.receiveShadow = true;
-    cylGroup.add(baseMesh);
+    cylProceduralGroup.add(baseMesh);
 
     // Subtle warm light catch ring right around the shell-to-base seat
     const glowOuterR = Math.max(cylR + 0.006, Math.min(outerTopR, cylR + 0.024));
@@ -801,14 +1062,14 @@ export function createStage3D(hostEl, options = {}) {
     );
     seatGlowRing.rotation.x = -Math.PI / 2;
     seatGlowRing.position.y = cylFloorY + baseH + 0.002;
-    cylGroup.add(seatGlowRing);
+    cylProceduralGroup.add(seatGlowRing);
 
     // Rear USB power cord strictly at 180° (world -Z)
     const cordY = cylFloorY + baseH * 0.42;
     const grommet = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.032, 0.065, 16), cordMat);
     grommet.rotation.x = Math.PI / 2;
     grommet.position.set(0, cordY, -(baseR + 0.022));
-    cylGroup.add(grommet);
+    cylProceduralGroup.add(grommet);
 
     const cordCurve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(0, cordY, -(baseR + 0.045)),
@@ -818,7 +1079,11 @@ export function createStage3D(hostEl, options = {}) {
       new THREE.Vector3(0.56, cylFloorY + 0.013, -(baseR + 1.25)),
     ]);
     const cordMesh = new THREE.Mesh(new THREE.TubeGeometry(cordCurve, 32, 0.013, 10, false), cordMat);
-    cylGroup.add(cordMesh);
+    cylProceduralGroup.add(cordMesh);
+
+    if (topRimLoaded) {
+      layoutTopRimGltf(liveCfg);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1035,6 +1300,7 @@ export function createStage3D(hostEl, options = {}) {
     const cyl = liveCfg.cylinder;
     const frm = liveCfg.flatFrame;
     const isSolidRear = cyl.rearWallMode === 'solid';
+    appliedRearWallMode = cyl.rearWallMode;
     const optical = rebuildOpticalLut(liveCfg);
 
     // Renderer tone mapping exposure (1.04 default) & IBL intensity (0.42 default)
@@ -1067,12 +1333,32 @@ export function createStage3D(hostEl, options = {}) {
       ? cyl.topRimEmissiveIntensity * 0.35
       : cyl.topRimEmissiveIntensity;
 
+    gltfTopRimMat.color.setHex(hexToInt(cyl.topRimColorHex, 0x22252b));
+    gltfTopRimMat.roughness = cyl.topRimRoughness;
+    gltfTopRimMat.metalness = cyl.topRimMetalness;
+    cylTopRimGroup.visible = Boolean(cyl.topRimEnabled);
+    if (fallbackTopRimMesh) {
+      fallbackTopRimMesh.visible = !topRimLoaded && Boolean(cyl.topRimEnabled);
+    }
+
+    // Sync cylinder matte-white PLA shader uniforms (filament color, exposure, near-zero solid LED bleed)
+    const plaLinear = srgbHexToLinearVec3(opt.filamentHex, '#ebe8e3');
+    const solidBleed = computeBeerLambertLinear(optical.rearWallThicknessMm || 3.8, opt);
+    for (const mat of [outerShellMat, bottomSkirtSolidMat]) {
+      mat.uniforms.uPlaAlbedo.value.copy(plaLinear);
+      mat.uniforms.uInternalBleed.value.set(solidBleed[0], solidBleed[1], solidBleed[2]);
+      mat.uniforms.uExposure.value = opt.toneMappingExposure;
+    }
+
     bottomSkirtMat.color.setHex(isSolidRear ? rgbToHexInt(optical.rearWallRgb) : topRimBakedInt);
+    if (bottomSkirtMesh) {
+      bottomSkirtMesh.material = isSolidRear ? bottomSkirtSolidMat : bottomSkirtMat;
+    }
 
     baseMat.color.setHex(hexToInt(cyl.baseColorHex, 0x22252b));
     baseMat.roughness = cyl.baseRoughness;
     seatGlowMat.color.setHex(hexToInt(opt.backlightHex, 0xfff1d8));
-    seatGlowMat.opacity = isSolidRear ? 0.1 : 0.22;
+    seatGlowMat.opacity = isSolidRear ? 0.05 : 0.22;
     cordMat.color.setHex(hexToInt(cyl.cordColorHex, 0x171513));
 
     // Dark matte self-standing lightbox frame materials (Spec B)
@@ -1094,6 +1380,51 @@ export function createStage3D(hostEl, options = {}) {
   // Initial cylinder geometry & calibrated lighting/materials
   buildCylinderMesh(activeStageConfig);
   syncLightingAndMaterials(activeStageConfig);
+
+  // Load CAD Top Rim collar (`/models/top-rim.gltf`) onto `cylGroup` -> `cylTopRimGroup`
+  const gltfLoader = new GLTFLoader();
+  gltfLoader.load(
+    TOP_RIM_MODEL_URL,
+    (gltf) => {
+      if (disposed) {
+        disposeObjectGroup(gltf.scene);
+        return;
+      }
+
+      const root = gltf.scene;
+      let meshCount = 0;
+      const discardedMats = new Set();
+      root.traverse((child) => {
+        if (!child.isMesh) return;
+        meshCount += 1;
+        if (child.material) {
+          const mats = Array.isArray(child.material) ? child.material : [child.material];
+          mats.forEach((m) => discardedMats.add(m));
+        }
+        child.material = gltfTopRimMat;
+        child.castShadow = true;
+        child.receiveShadow = true;
+      });
+      discardedMats.forEach((m) => {
+        if (m && typeof m.dispose === 'function') m.dispose();
+      });
+
+      if (meshCount === 0) {
+        console.error(`[stage3D] Loaded ${TOP_RIM_MODEL_URL} contained zero meshes.`);
+        return;
+      }
+
+      disposeGroupGeometries(topRimPivot);
+      topRimModel = root;
+      topRimPivot.add(topRimModel);
+      topRimLoaded = true;
+      layoutTopRimGltf(activeStageConfig);
+    },
+    undefined,
+    (err) => {
+      console.error(`[stage3D] Failed to load cylinder Top Rim GLTF (${TOP_RIM_MODEL_URL}):`, err);
+    }
+  );
 
   // ---------------------------------------------------------------------------
   // Damped Spherical Camera Orbit + Wheel Zoom + 2-Finger Pinch (3D canvas ONLY)
@@ -1280,9 +1611,6 @@ export function createStage3D(hostEl, options = {}) {
   updateSize();
   resetCameraForProduct('lamp-1', 'portrait', true);
 
-  let rafId = 0;
-  let disposed = false;
-
   function renderLoop() {
     if (disposed) return;
     rafId = requestAnimationFrame(renderLoop);
@@ -1305,8 +1633,8 @@ export function createStage3D(hostEl, options = {}) {
   }
   renderLoop();
 
-  function syncTablePosition(productId, orientation) {
-    const opt = activeStageConfig.optics;
+  function syncTablePosition(productId, orientation, effectiveCfg = activeStageConfig) {
+    const opt = effectiveCfg.optics;
     if (productId === 'frame-1') {
       tableGroup.position.y = plaqueFloorY;
       const widthScale = clamp(plaqueOuterWidthUnit / 1.3, 0.7, 1.8);
@@ -1324,7 +1652,7 @@ export function createStage3D(hostEl, options = {}) {
     } else {
       tableGroup.position.y = cylFloorY;
       spillDisc.scale.set(cylBaseScale, cylBaseScale, 1);
-      spillDisc.material.opacity = activeStageConfig.cylinder.rearWallMode === 'solid' ? 0.34 : 0.52;
+      spillDisc.material.opacity = effectiveCfg.cylinder.rearWallMode === 'solid' ? 0.34 : 0.52;
       contactShadow.scale.set(0.88 * cylBaseScale, 0.88 * cylBaseScale, 1);
       // Cylinder internal PointLight(0xfff1d8, 2.6 * backlightIntensity, 260 mm, 1.4)
       internalLight.position.set(0, 0.1, 0);
@@ -1346,17 +1674,20 @@ export function createStage3D(hostEl, options = {}) {
   function applyStudioDisplayConfig(nextConfig, stateOverride) {
     const liveCfg = normalizeStageConfig(nextConfig);
     activeStageConfig = liveCfg;
+    const targetState = stateOverride || lastState;
+    const effectiveCfg = getEffectiveConfigForState(targetState, liveCfg);
 
     // 1. Rebuild Beer-Lambert 4000K optical LUT & update lighting / material finishes in place
-    syncLightingAndMaterials(liveCfg);
+    syncLightingAndMaterials(effectiveCfg);
 
-    // 2. Rebuild cylinder geometry ONLY if cylinder/base dimensions changed
+    // 2. Rebuild cylinder geometry ONLY if cylinder/base dimensions changed; always re-seat GLTF rim
     if (getCylinderDimKey(liveCfg) !== builtCylDimKey) {
       buildCylinderMesh(liveCfg);
+    } else if (topRimLoaded) {
+      layoutTopRimGltf(liveCfg);
     }
 
     // 3. Rebuild dark lightbox frame geometry ONLY if built/active AND dimensions changed
-    const targetState = stateOverride || lastState;
     const activeOrientation = targetState?.orientation || builtPlaqueOrientation || 'portrait';
     const shouldCheckPlaque =
       targetState?.productId === 'frame-1' || builtPlaqueOrientation !== null;
@@ -1378,10 +1709,11 @@ export function createStage3D(hostEl, options = {}) {
       } else {
         texEngine.updateCylinderTexture(targetState, liveCfg);
         cylTexture.needsUpdate = true;
+        cylSolidMaskTex.needsUpdate = true;
       }
-      syncTablePosition(targetState.productId, targetState.orientation);
+      syncTablePosition(targetState.productId, targetState.orientation, effectiveCfg);
     } else {
-      syncTablePosition(currentProductId, activeOrientation);
+      syncTablePosition(currentProductId, activeOrientation, effectiveCfg);
     }
   }
 
@@ -1418,14 +1750,19 @@ export function createStage3D(hostEl, options = {}) {
           resetCameraForProduct('frame-1', state.orientation, false);
         }
       } else {
+        const effectiveCfg = getEffectiveConfigForState(state, activeStageConfig);
+        if (effectiveCfg.cylinder.rearWallMode !== appliedRearWallMode) {
+          syncLightingAndMaterials(effectiveCfg);
+        }
         if (getCylinderDimKey(activeStageConfig) !== builtCylDimKey) {
           buildCylinderMesh(activeStageConfig);
         }
         texEngine.updateCylinderTexture(state, activeStageConfig);
         cylTexture.needsUpdate = true;
+        cylSolidMaskTex.needsUpdate = true;
         cylGroup.visible = true;
         frameGroup.visible = false;
-        syncTablePosition(state.productId, state.orientation);
+        syncTablePosition(state.productId, state.orientation, effectiveCfg);
         if (prevProduct === 'frame-1') {
           resetCameraForProduct(state.productId, 'portrait', false);
         }
@@ -1449,6 +1786,7 @@ export function createStage3D(hostEl, options = {}) {
 
     dispose() {
       disposed = true;
+      texEngine.dispose();
       cancelAnimationFrame(rafId);
       ro.disconnect();
       dom.removeEventListener('pointerdown', onPointerDown);
@@ -1456,7 +1794,8 @@ export function createStage3D(hostEl, options = {}) {
       dom.removeEventListener('pointerup', onPointerUp);
       dom.removeEventListener('pointercancel', onPointerUp);
       dom.removeEventListener('wheel', onWheel);
-      disposeGroupGeometries(cylGroup);
+      disposeGroupGeometries(cylProceduralGroup);
+      disposeGroupGeometries(cylTopRimGroup);
       disposeGroupGeometries(frameGroup);
       disposeObjectGroup(tableGroup);
       for (const mat of [
@@ -1464,7 +1803,9 @@ export function createStage3D(hostEl, options = {}) {
         innerShellMat,
         innerDiffuserMat,
         topRimMat,
+        gltfTopRimMat,
         bottomSkirtMat,
+        bottomSkirtSolidMat,
         baseMat,
         seatGlowMat,
         cordMat,
@@ -1476,6 +1817,7 @@ export function createStage3D(hostEl, options = {}) {
         mat.dispose();
       }
       cylTexture.dispose();
+      cylSolidMaskTex.dispose();
       plaqueTexture.dispose();
       matteGrainTex.dispose();
       spillTex.dispose();

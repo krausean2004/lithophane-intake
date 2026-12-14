@@ -1,7 +1,16 @@
-import { getStudioDisplayConfig } from '../config/studioDisplayConfig.js';
+import { defaultStudioDisplayConfig, getStudioDisplayConfig } from '../config/studioDisplayConfig.js';
+import {
+  CYL_CAPTION_HEIGHT_MM,
+  FLAT_CAPTION_HEIGHT_MM,
+  isCaptionReserved,
+} from './captionRenderer.js';
 
 const WRAP_EPSILON_DEG = 0.05;
 const MIN_NORM_CROP = 0.08;
+
+/** Default single-photo lamp wrap arc bounds aligned with Suite's `[360 - maxDeadSpaceDeg, 360 - minDeadSpaceDeg]`. */
+export const LAMP1_MIN_ARC = defaultStudioDisplayConfig.wrapLimits.lamp1.minDeg;
+export const LAMP1_MAX_ARC = defaultStudioDisplayConfig.wrapLimits.lamp1.maxDeg;
 
 /** Clamp a numeric value into [min, max]. */
 export function clamp(value, min, max) {
@@ -30,44 +39,121 @@ export function detectPhotoOrientation(naturalWidth, naturalHeight) {
 }
 
 /**
- * Exact zero-stretch cylinder wrap math:
- *   wrapDeg = ((cropW_px / cropH_px) * 140 / (Math.PI * 90)) * 360
+ * Return the active printable cylinder photo band height in mm:
+ *   `printableHeightMm = heightMm - topRimHeightMm - bottomSkirtHeightMm`
+ * Default: `140 - 2.5 - 5.03 = 132.47 mm`, driven live by `studioDisplayConfig.cylinder`.
+ *
+ * @param {object} [config]
+ * @returns {number}
+ */
+export function getCylinderPrintableHeightMm(config = getStudioDisplayConfig()) {
+  const dCyl = defaultStudioDisplayConfig.cylinder;
+  const cyl = config?.cylinder || config?.dimensions?.cylinder || dCyl;
+  const hasExplicitRimOrSkirt =
+    cyl.topRimHeightMm !== undefined ||
+    cyl.bottomSkirtHeightMm !== undefined ||
+    cyl.bottomSkirtMm !== undefined ||
+    cyl.bottomBandMm !== undefined;
+  if (!hasExplicitRimOrSkirt && Number.isFinite(Number(cyl.printableHeightMm)) && Number(cyl.printableHeightMm) > 0) {
+    return Number(cyl.printableHeightMm);
+  }
+  const heightMm = Number.isFinite(Number(cyl.heightMm)) && Number(cyl.heightMm) > 0
+    ? Number(cyl.heightMm)
+    : dCyl.heightMm;
+  const topRimHeightMm = Number.isFinite(Number(cyl.topRimHeightMm))
+    ? Math.max(0, Number(cyl.topRimHeightMm))
+    : dCyl.topRimHeightMm;
+  const rawBottom = cyl.bottomSkirtHeightMm ?? cyl.bottomSkirtMm ?? cyl.bottomBandMm;
+  const bottomSkirtHeightMm = Number.isFinite(Number(rawBottom))
+    ? Math.max(0, Number(rawBottom))
+    : dCyl.bottomSkirtHeightMm;
+  const derived = Number((heightMm - topRimHeightMm - bottomSkirtHeightMm).toFixed(6));
+  if (Number.isFinite(derived) && derived > 0) {
+    return derived;
+  }
+  return dCyl.printableHeightMm;
+}
+
+function getCylinderDiameterMm(config = getStudioDisplayConfig()) {
+  const dCyl = defaultStudioDisplayConfig.cylinder;
+  const cyl = config?.cylinder || config?.dimensions?.cylinder || dCyl;
+  const diameterMm = Number(cyl.diameterMm);
+  return Number.isFinite(diameterMm) && diameterMm > 0 ? diameterMm : dCyl.diameterMm;
+}
+
+/**
+ * Return the active cylinder photo height in mm, deducting `CYL_CAPTION_HEIGHT_MM` (16 mm)
+ * whenever the optional glowing caption strip is enabled so wrap math stays strictly zero-stretch.
+ *
+ * @param {object} [config]
+ * @param {boolean} [captionActive=false]
+ * @returns {number}
+ */
+export function getEffectiveCylinderPhotoHeightMm(
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
+  const printableH = getCylinderPrintableHeightMm(config);
+  if (!captionActive) return printableH;
+  return Math.max(10, Number((printableH - CYL_CAPTION_HEIGHT_MM).toFixed(6)));
+}
+
+/**
+ * Exact zero-stretch cylinder wrap math driven live by `studioDisplayConfig.cylinder`:
+ *   wrapDeg = ((cropW_px / cropH_px) * photoHeightMm / (Math.PI * diameterMm)) * 360
+ * Default (`90 mm` diameter, `132.47 mm` printable photo band height; `116.47 mm` with 16 mm caption).
  *
  * @param {number} cropW_px
  * @param {number} cropH_px
  * @param {object} [config]
+ * @param {boolean} [captionActive=false]
  * @returns {number}
  */
-export function computeCylinderWrapDeg(cropW_px, cropH_px, config = getStudioDisplayConfig()) {
+export function computeCylinderWrapDeg(
+  cropW_px,
+  cropH_px,
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
   const w = Number(cropW_px) || 0;
   const h = Number(cropH_px) || 0;
   if (w <= 0 || h <= 0) return 0;
-  const { diameterMm, heightMm } = config.dimensions.cylinder;
-  return (((w / h) * heightMm) / (Math.PI * diameterMm)) * 360;
+  const diameterMm = getCylinderDiameterMm(config);
+  const photoHeightMm = getEffectiveCylinderPhotoHeightMm(config, captionActive);
+  return (((w / h) * photoHeightMm) / (Math.PI * diameterMm)) * 360;
 }
 
 /** Inverse of `computeCylinderWrapDeg`: pixel aspect ratio (cropW_px / cropH_px) for a wrap arc. */
-export function aspectRatioForWrapDeg(wrapDeg, config = getStudioDisplayConfig()) {
+export function aspectRatioForWrapDeg(
+  wrapDeg,
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
   const deg = Math.max(1, Number(wrapDeg) || 1);
-  const { diameterMm, heightMm } = config.dimensions.cylinder;
-  return ((deg / 360) * (Math.PI * diameterMm)) / heightMm;
+  const diameterMm = getCylinderDiameterMm(config);
+  const photoHeightMm = getEffectiveCylinderPhotoHeightMm(config, captionActive);
+  return ((deg / 360) * (Math.PI * diameterMm)) / photoHeightMm;
 }
+
+/** Alias matching framing parity spec naming for `aspectRatioForWrapDeg`. */
+export const wrapDegToAspect = aspectRatioForWrapDeg;
 
 /**
  * Return the active cylinder wrap span (degrees) for a slot using its normalized crop.
  *
  * @param {{ naturalWidth: number, naturalHeight: number, crop: { w: number, h: number } }} slot
  * @param {object} [config]
+ * @param {boolean} [captionActive=false]
  * @returns {number}
  */
-export function getSlotWrapDeg(slot, config = getStudioDisplayConfig()) {
+export function getSlotWrapDeg(slot, config = getStudioDisplayConfig(), captionActive = false) {
   if (!slot || !slot.crop) return 0;
   const nw = Math.max(0, Number(slot.naturalWidth) || 0);
   const nh = Math.max(0, Number(slot.naturalHeight) || 0);
   if (!nw || !nh) return 0;
   const cropW_px = clamp(slot.crop.w, 0.001, 1) * nw;
   const cropH_px = clamp(slot.crop.h, 0.001, 1) * nh;
-  return computeCylinderWrapDeg(cropW_px, cropH_px, config);
+  return computeCylinderWrapDeg(cropW_px, cropH_px, config, captionActive);
 }
 
 /** Ensure a normalized crop `{ x, y, w, h }` stays strictly inside `[0, 1] x [0, 1]`. */
@@ -94,7 +180,8 @@ export function clampCropToWrapRange(
   naturalHeight,
   minDeg,
   maxDeg,
-  config = getStudioDisplayConfig()
+  config = getStudioDisplayConfig(),
+  captionActive = false
 ) {
   const nw = Math.max(1, Number(naturalWidth) || 1200);
   const nh = Math.max(1, Number(naturalHeight) || 1500);
@@ -107,10 +194,14 @@ export function clampCropToWrapRange(
   let w = safe.w;
   let h = safe.h;
 
-  const currentWrap = computeCylinderWrapDeg(w * nw, h * nh, config);
+  const currentWrap = computeCylinderWrapDeg(w * nw, h * nh, config, captionActive);
 
   if (currentWrap > safeMax) {
-    const targetAspect = aspectRatioForWrapDeg(Math.max(safeMin, safeMax - WRAP_EPSILON_DEG), config);
+    const targetAspect = aspectRatioForWrapDeg(
+      Math.max(safeMin, safeMax - WRAP_EPSILON_DEG),
+      config,
+      captionActive
+    );
     const neededW = (targetAspect * (h * nh)) / nw;
     if (neededW >= MIN_NORM_CROP) {
       w = Math.min(1, neededW);
@@ -119,7 +210,7 @@ export function clampCropToWrapRange(
       h = Math.min(1, (w * nw) / (targetAspect * nh));
     }
   } else if (currentWrap < safeMin) {
-    const targetAspect = aspectRatioForWrapDeg(safeMin + WRAP_EPSILON_DEG, config);
+    const targetAspect = aspectRatioForWrapDeg(safeMin + WRAP_EPSILON_DEG, config, captionActive);
     const neededW = (targetAspect * (h * nh)) / nw;
     if (neededW <= 1) {
       w = Math.max(MIN_NORM_CROP, neededW);
@@ -178,20 +269,68 @@ export function fitLockedAspectCrop(naturalWidth, naturalHeight, targetAspect, e
   });
 }
 
+/**
+ * Return the active physical photo dimensions in mm for `frame-1`, deducting
+ * `FLAT_CAPTION_HEIGHT_MM` (15 mm) from height when the optional caption strip is enabled
+ * (`108×129 mm` portrait or `144×93 mm` landscape by default).
+ */
+export function getPlaquePhotoDimensionsMm(
+  orientation = 'portrait',
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
+  const p = config?.dimensions?.plaque || defaultStudioDisplayConfig.dimensions.plaque;
+  const dim = orientation === 'landscape' ? p.landscape : p.portrait;
+  const widthMm = dim.widthMm;
+  const fullHeightMm = dim.heightMm;
+  const captionHeightMm = captionActive ? FLAT_CAPTION_HEIGHT_MM : 0;
+  const heightMm = captionActive
+    ? Math.max(10, Number((fullHeightMm - FLAT_CAPTION_HEIGHT_MM).toFixed(6)))
+    : fullHeightMm;
+  return {
+    widthMm,
+    fullHeightMm,
+    heightMm,
+    captionHeightMm,
+    aspectRatio: captionActive ? widthMm / heightMm : dim.aspectRatio,
+  };
+}
+
 /** Return the target pixel aspect ratio for `frame-1` in the given orientation. */
-export function getPlaqueAspectRatio(orientation = 'portrait', config = getStudioDisplayConfig()) {
-  const p = config.dimensions.plaque;
-  return orientation === 'landscape' ? p.landscape.aspectRatio : p.portrait.aspectRatio;
+export function getPlaqueAspectRatio(
+  orientation = 'portrait',
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
+  return getPlaquePhotoDimensionsMm(orientation, config, captionActive).aspectRatio;
 }
 
 /**
  * Compute dynamic `[minDeg, maxDeg]` wrap bounds for a cylinder slot, honoring the
  * `8°` glowing divider gap between both photos on `lamp-2`.
  */
-export function getSlotWrapBounds(productId, slotIdx, slots, config = getStudioDisplayConfig()) {
-  const { lamp1, lamp2 } = config.wrapLimits;
+export function getSlotWrapBounds(
+  productId,
+  slotIdx,
+  slots,
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
+  const { lamp1, lamp2 } = config?.wrapLimits || defaultStudioDisplayConfig.wrapLimits;
   if (productId === 'lamp-1') {
-    return { minDeg: lamp1.minDeg, maxDeg: lamp1.maxDeg, gapLimitDeg: lamp1.maxDeg };
+    const dCyl = defaultStudioDisplayConfig.cylinder;
+    const cyl = config?.cylinder || config?.dimensions?.cylinder || dCyl;
+    const suiteMin = Number.isFinite(Number(cyl.maxDeadSpaceDeg))
+      ? 360 - Number(cyl.maxDeadSpaceDeg)
+      : LAMP1_MIN_ARC;
+    const suiteMax = Number.isFinite(Number(cyl.minDeadSpaceDeg))
+      ? 360 - Number(cyl.minDeadSpaceDeg)
+      : LAMP1_MAX_ARC;
+    const minDeg = Math.max(suiteMin, Number(lamp1?.minDeg ?? suiteMin));
+    const maxDeg = Math.min(suiteMax, Number(lamp1?.maxDeg ?? suiteMax));
+    const safeMin = minDeg < maxDeg ? minDeg : suiteMin;
+    const safeMax = minDeg < maxDeg ? maxDeg : suiteMax;
+    return { minDeg: safeMin, maxDeg: safeMax, gapLimitDeg: safeMax };
   }
   if (productId !== 'lamp-2') {
     return { minDeg: 0, maxDeg: 360, gapLimitDeg: 360 };
@@ -204,7 +343,7 @@ export function getSlotWrapBounds(productId, slotIdx, slots, config = getStudioD
   }
 
   const sep = shortestAngularDistanceDeg(slotA.angleDeg, slotB.angleDeg);
-  const otherWrap = getSlotWrapDeg(slotB, config);
+  const otherWrap = getSlotWrapDeg(slotB, config, captionActive);
   const maxSum = Math.max(lamp2.minDeg * 2, 2 * (sep - lamp2.dividerGapDeg));
   const gapLimitDeg = clamp(maxSum - otherWrap, lamp2.minDeg, lamp2.maxDeg);
   return {
@@ -220,9 +359,15 @@ export function getSlotWrapBounds(productId, slotIdx, slots, config = getStudioD
  * Compute the angular gap (in degrees) between the two photo arcs on `lamp-2`
  * along both the shorter arc and longer arc around the 360° cylinder.
  */
-export function getLamp2GapDegrees(slot0, slot1, config = getStudioDisplayConfig()) {
+export function getLamp2GapDegrees(
+  slot0,
+  slot1,
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
   const sep = shortestAngularDistanceDeg(slot0.angleDeg, slot1.angleDeg);
-  const halfSum = (getSlotWrapDeg(slot0, config) + getSlotWrapDeg(slot1, config)) / 2;
+  const halfSum =
+    (getSlotWrapDeg(slot0, config, captionActive) + getSlotWrapDeg(slot1, config, captionActive)) / 2;
   return {
     separationDeg: sep,
     nearGapDeg: sep - halfSum,
@@ -238,7 +383,8 @@ export function clampLamp2AngleDeg(
   slotIdx,
   candidateDeg,
   slots,
-  config = getStudioDisplayConfig()
+  config = getStudioDisplayConfig(),
+  captionActive = false
 ) {
   const otherIdx = slotIdx === 0 ? 1 : 0;
   const slotA = slots?.[slotIdx];
@@ -247,8 +393,8 @@ export function clampLamp2AngleDeg(
   if (!slotA || !slotB) return candidate;
 
   const { dividerGapDeg } = config.wrapLimits.lamp2;
-  const wrapA = getSlotWrapDeg(slotA, config);
-  const wrapB = getSlotWrapDeg(slotB, config);
+  const wrapA = getSlotWrapDeg(slotA, config, captionActive);
+  const wrapB = getSlotWrapDeg(slotB, config, captionActive);
   const minSep = Math.min(180, (wrapA + wrapB) / 2 + dividerGapDeg + WRAP_EPSILON_DEG);
 
   const otherAngle = normalizeAngleDeg(slotB.angleDeg);
@@ -276,7 +422,12 @@ export function clampLamp2AngleDeg(
  * @param {{ mode?: 'balanced' | 'clamp-priority', prioritySlot?: 0 | 1, config?: object }} [options]
  */
 export function enforceLamp2NonOverlapCrops(slots, options = {}) {
-  const { mode = 'balanced', prioritySlot = 0, config = getStudioDisplayConfig() } = options;
+  const {
+    mode = 'balanced',
+    prioritySlot = 0,
+    config = getStudioDisplayConfig(),
+    captionActive = false,
+  } = options;
   if (!Array.isArray(slots) || slots.length < 2) return slots || [];
 
   const { minDeg, maxDeg, dividerGapDeg } = config.wrapLimits.lamp2;
@@ -297,16 +448,32 @@ export function enforceLamp2NonOverlapCrops(slots, options = {}) {
   let s0 = {
     ...slots[0],
     angleDeg: a0,
-    crop: clampCropToWrapRange(slots[0].crop, slots[0].naturalWidth, slots[0].naturalHeight, minDeg, maxDeg, config),
+    crop: clampCropToWrapRange(
+      slots[0].crop,
+      slots[0].naturalWidth,
+      slots[0].naturalHeight,
+      minDeg,
+      maxDeg,
+      config,
+      captionActive
+    ),
   };
   let s1 = {
     ...slots[1],
     angleDeg: a1,
-    crop: clampCropToWrapRange(slots[1].crop, slots[1].naturalWidth, slots[1].naturalHeight, minDeg, maxDeg, config),
+    crop: clampCropToWrapRange(
+      slots[1].crop,
+      slots[1].naturalWidth,
+      slots[1].naturalHeight,
+      minDeg,
+      maxDeg,
+      config,
+      captionActive
+    ),
   };
 
-  const w0 = getSlotWrapDeg(s0, config);
-  const w1 = getSlotWrapDeg(s1, config);
+  const w0 = getSlotWrapDeg(s0, config, captionActive);
+  const w1 = getSlotWrapDeg(s1, config, captionActive);
   const maxSum = Math.max(minDeg * 2, 2 * (sep - dividerGapDeg) - WRAP_EPSILON_DEG * 2);
 
   if (w0 + w1 <= maxSum + 1e-6) {
@@ -340,11 +507,27 @@ export function enforceLamp2NonOverlapCrops(slots, options = {}) {
 
   s0 = {
     ...s0,
-    crop: clampCropToWrapRange(s0.crop, s0.naturalWidth, s0.naturalHeight, minDeg, target0, config),
+    crop: clampCropToWrapRange(
+      s0.crop,
+      s0.naturalWidth,
+      s0.naturalHeight,
+      minDeg,
+      target0,
+      config,
+      captionActive
+    ),
   };
   s1 = {
     ...s1,
-    crop: clampCropToWrapRange(s1.crop, s1.naturalWidth, s1.naturalHeight, minDeg, target1, config),
+    crop: clampCropToWrapRange(
+      s1.crop,
+      s1.naturalWidth,
+      s1.naturalHeight,
+      minDeg,
+      target1,
+      config,
+      captionActive
+    ),
   };
 
   return [s0, s1];
@@ -360,23 +543,25 @@ export function computeInitialCrop({
   orientation = 'portrait',
   maxWrapDeg = null,
   config = getStudioDisplayConfig(),
+  captionActive = false,
 }) {
   const nw = Math.max(1, Number(naturalWidth) || 1200);
   const nh = Math.max(1, Number(naturalHeight) || 1500);
 
   if (productId === 'frame-1') {
-    return fitLockedAspectCrop(nw, nh, getPlaqueAspectRatio(orientation, config));
+    return fitLockedAspectCrop(nw, nh, getPlaqueAspectRatio(orientation, config, captionActive));
   }
 
   const base = { x: 0, y: 0, w: 1, h: 1 };
   if (productId === 'lamp-1') {
-    const { minDeg, maxDeg } = config.wrapLimits.lamp1;
-    return clampCropToWrapRange(base, nw, nh, minDeg, maxWrapDeg ?? maxDeg, config);
+    const { minDeg, maxDeg } = getSlotWrapBounds('lamp-1', 0, null, config, captionActive);
+    const upper = maxWrapDeg !== null && maxWrapDeg !== undefined ? clamp(maxWrapDeg, minDeg, maxDeg) : maxDeg;
+    return clampCropToWrapRange(base, nw, nh, minDeg, upper, config, captionActive);
   }
 
   const { minDeg, maxDeg } = config.wrapLimits.lamp2;
   const upper = maxWrapDeg ? clamp(maxWrapDeg, minDeg, maxDeg) : maxDeg;
-  return clampCropToWrapRange(base, nw, nh, minDeg, upper, config);
+  return clampCropToWrapRange(base, nw, nh, minDeg, upper, config, captionActive);
 }
 
 /**
@@ -398,6 +583,7 @@ export function evaluateClarityForSlot({
   productId = 'lamp-1',
   orientation = 'portrait',
   config = getStudioDisplayConfig(),
+  captionActive = false,
 }) {
   const { clarityTiers, dimensions } = config;
   const mmPerInch = dimensions.mmPerInch;
@@ -422,13 +608,13 @@ export function evaluateClarityForSlot({
   let heightMm = 0;
 
   if (productId === 'frame-1') {
-    const dim = orientation === 'landscape' ? dimensions.plaque.landscape : dimensions.plaque.portrait;
+    const dim = getPlaquePhotoDimensionsMm(orientation, config, captionActive);
     widthMm = dim.widthMm;
     heightMm = dim.heightMm;
   } else {
-    heightMm = dimensions.cylinder.heightMm;
-    const wrapDeg = computeCylinderWrapDeg(cropW_px, cropH_px, config);
-    widthMm = (wrapDeg / 360) * dimensions.cylinder.circumferenceMm;
+    heightMm = getEffectiveCylinderPhotoHeightMm(config, captionActive);
+    const wrapDeg = computeCylinderWrapDeg(cropW_px, cropH_px, config, captionActive);
+    widthMm = (wrapDeg / 360) * (Math.PI * getCylinderDiameterMm(config));
   }
 
   const pxPerInX = widthMm > 0 ? cropW_px / (widthMm / mmPerInch) : 0;
@@ -464,6 +650,7 @@ export function evaluateLiveClarity(slotIdx, state) {
     slot,
     productId: state?.productId || 'lamp-1',
     orientation: state?.orientation || 'portrait',
+    captionActive: isCaptionReserved(state?.caption),
   });
 }
 
@@ -475,4 +662,46 @@ export function describeWrapCoverage(wrapDeg) {
   if (d >= 120) return 'Balanced wrap';
   if (d >= 85) return 'Classic portrait wrap';
   return 'Focused photo panel';
+}
+
+/**
+ * Compute the 3D camera target `(thetaDeg, phiDeg)` when revealing the cylinder rear wall
+ * ("Soft Warm Glow" / "Photo Spotlight") so customers always see past the photo edge onto
+ * the exposed back wall.
+ *
+ * For `lamp-2` in Side-to-Side widest-wrap mode (`opposite`, photos at -90° & +90°), the
+ * exposed back seam sits at 180°, so the camera swings past Photo 2's trailing edge toward
+ * the rear wall (`160°–180°`, `phiDeg = 70` ≈ 0.35 rad upward tilt).
+ *
+ * @param {object} state
+ * @param {object} [config]
+ * @returns {{ thetaDeg: number, phiDeg: number }}
+ */
+export function getRearWallCameraAngle(state, config = getStudioDisplayConfig()) {
+  const phiDeg = 70; // ~0.35 rad above horizontal so photo edge, full back wall, and top rim peek are visible
+  const captionReserved = isCaptionReserved(state?.caption);
+
+  if (state?.productId === 'lamp-2' && state?.cyl2Mode === 'opposite') {
+    const slot1 = state?.slots?.[1];
+    const w1 = getSlotWrapDeg(slot1, config, captionReserved);
+    const a1 = normalizeAngleDeg(slot1?.angleDeg ?? 90);
+    // Swing past Photo 2's rear edge toward the exposed 180° back wall
+    const rearEdge = Math.abs(a1) + w1 / 2;
+    const thetaDeg = Math.min(180, Math.max(160, Math.round(rearEdge + 22)));
+    return { thetaDeg, phiDeg };
+  }
+
+  let wrapDeg = getSlotWrapDeg(state?.slots?.[0], config, captionReserved);
+  if (state?.productId === 'lamp-2') {
+    const w0 = wrapDeg;
+    const w1 = getSlotWrapDeg(state?.slots?.[1], config, captionReserved);
+    const a0 = Number(state?.slots?.[0]?.angleDeg) || 0;
+    const a1 = Number(state?.slots?.[1]?.angleDeg) || 0;
+    const leftEdge = Math.min(a0 - w0 / 2, a1 - w1 / 2);
+    const rightEdge = Math.max(a0 + w0 / 2, a1 + w1 / 2);
+    wrapDeg = Math.max(w0, w1, rightEdge - leftEdge);
+  }
+
+  const thetaDeg = Math.min(165, Math.max(125, Math.round(wrapDeg / 2 + 32)));
+  return { thetaDeg, phiDeg };
 }

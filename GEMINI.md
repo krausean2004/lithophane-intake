@@ -21,8 +21,8 @@ Zero-login, mobile-first single-page 3D configurator & Spark-safe Firestore phot
 
 ## Geometry, Wrap Math & Mandatory 2-Photo Flow
 - **Cylinder Lamps (`90×140 mm`)**: Unlocked aspect, **8 handles** (4 corners + 4 amber mid-edge pills). Zero-stretch wrap:
-  `wrapDeg = ((cropW_px / cropH_px) * 140 / (Math.PI * 90)) * 360`
-  `lamp-1`: `55°–300°`. `lamp-2`: `50°–155°` per slot with `8°` minimum glowing divider gap.
+  `wrapDeg = ((cropW_px / cropH_px) * printableHeightMm / (Math.PI * diameterMm)) * 360` (`printableHeightMm = 140 - 2.5 - 5.03 = 132.47 mm` default).
+  `lamp-1`: `60°–360°` (`[360 - maxDeadSpaceDeg, 360 - minDeadSpaceDeg]`). `lamp-2`: `50°–155°` per slot with `8°` minimum glowing divider gap.
 - **Framed Light Plaque (`108×144 mm` portrait / `144×108 mm` landscape)**: Auto-detected orientation with manual override; strictly locked `3:4` / `4:3`, **4 corner handles only**.
 - **Linear `lamp-2` Stages**: `'A'` (0/2) → `'B'` (framing Photo 1) → `'C'` (Photo 2 required prompt + 1-photo escape hatch) → `'D'` (both uploaded; unlocks Front / Opposite / Custom 360° dial).
 - **Live Cropped Clarity Guard**: `>= 180` px/in sage (`great`), `120–179` px/in amber (`good`), `< 120` px/in soft coral (`low`) + `Reset Crop`.

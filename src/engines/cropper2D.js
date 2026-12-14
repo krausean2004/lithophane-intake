@@ -1,8 +1,18 @@
 import {
+  applyCanvasLetterSpacing,
+  buildCaptionCanvasFont,
+  fitCaptionFontSize,
+  getCaptionDisplayText,
+  getCaptionFontById,
+  isCaptionReserved,
+} from './captionRenderer.js';
+import {
   aspectRatioForWrapDeg,
   clamp,
   computeCylinderWrapDeg,
+  getEffectiveCylinderPhotoHeightMm,
   getPlaqueAspectRatio,
+  getPlaquePhotoDimensionsMm,
   getSlotWrapBounds,
   sanitizeNormalizedCrop,
 } from './cropPhysics.js';
@@ -67,18 +77,20 @@ export function mountCropper2D(canvas, options) {
   const pointers = new Map();
   let interaction = null; // { mode: 'move'|'nw'|...|'pinch', startCrop, startPt, startDist, startMid }
 
-  function computeLayout(slot) {
+  function computeLayout(slot, reserveCaptionBar = false) {
     const parent = canvas.parentElement;
     const availW = Math.max(200, Math.floor((parent?.clientWidth || canvas.clientWidth || 320)));
     const nw = Math.max(1, Number(slot?.naturalWidth) || 1200);
     const nh = Math.max(1, Number(slot?.naturalHeight) || 1500);
     const imgAspect = nw / nh;
 
-    const pad = 12;
-    const innerMaxW = Math.max(140, availW - pad * 2);
-    const maxCanvasH = window.innerWidth < 900 ? 275 : 320;
-    const minCanvasH = 195;
-    const innerMaxH = maxCanvasH - pad * 2;
+    const padSide = 12;
+    const padTop = 12;
+    const padBottom = reserveCaptionBar ? 50 : 12;
+    const innerMaxW = Math.max(140, availW - padSide * 2);
+    const maxCanvasH = (window.innerWidth < 900 ? 275 : 320) + (reserveCaptionBar ? 38 : 0);
+    const minCanvasH = 195 + (reserveCaptionBar ? 34 : 0);
+    const innerMaxH = maxCanvasH - padTop - padBottom;
 
     let imgW = innerMaxW;
     let imgH = imgW / imgAspect;
@@ -87,7 +99,8 @@ export function mountCropper2D(canvas, options) {
       imgW = imgH * imgAspect;
     }
 
-    const cssH = Math.max(minCanvasH, Math.ceil(imgH + pad * 2));
+    const cssH = Math.max(minCanvasH, Math.ceil(imgH + padTop + padBottom));
+    const innerH = cssH - padTop - padBottom;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
     layout.cssW = availW;
@@ -96,7 +109,7 @@ export function mountCropper2D(canvas, options) {
     layout.imgW = imgW;
     layout.imgH = imgH;
     layout.imgX = (availW - imgW) / 2;
-    layout.imgY = (cssH - imgH) / 2;
+    layout.imgY = padTop + Math.max(0, (innerH - imgH) / 2);
 
     const targetW = Math.round(availW * dpr);
     const targetH = Math.round(cssH * dpr);
@@ -186,9 +199,19 @@ export function mountCropper2D(canvas, options) {
     return sanitizeNormalizedCrop({ x, y, w, h });
   }
 
-  function solveUnlockedResize(handle, startCrop, dxNorm, dyNorm, nw, nh, minDeg, maxDeg) {
-    const minAspect = aspectRatioForWrapDeg(minDeg + 0.08);
-    const maxAspect = aspectRatioForWrapDeg(Math.max(minDeg + 0.08, maxDeg - 0.08));
+  function solveUnlockedResize(
+    handle,
+    startCrop,
+    dxNorm,
+    dyNorm,
+    nw,
+    nh,
+    minDeg,
+    maxDeg,
+    captionActive = false
+  ) {
+    const minAspect = aspectRatioForWrapDeg(minDeg + 0.08, undefined, captionActive);
+    const maxAspect = aspectRatioForWrapDeg(Math.max(minDeg + 0.08, maxDeg - 0.08), undefined, captionActive);
 
     const left0 = startCrop.x;
     const top0 = startCrop.y;
@@ -232,7 +255,7 @@ export function mountCropper2D(canvas, options) {
     let w = clamp(anchorRight ? startCrop.w - dxNorm : startCrop.w + dxNorm, MIN_NORM, maxAvailW);
     let h = clamp(anchorBottom ? startCrop.h - dyNorm : startCrop.h + dyNorm, MIN_NORM, maxAvailH);
 
-    const wrap = computeCylinderWrapDeg(w * nw, h * nh);
+    const wrap = computeCylinderWrapDeg(w * nw, h * nh, undefined, captionActive);
     if (wrap > maxDeg - 0.06) {
       const capW = (maxAspect * h * nh) / nw;
       if (capW >= MIN_NORM) {
@@ -274,13 +297,83 @@ export function mountCropper2D(canvas, options) {
     });
   }
 
+  function drawReservedCaptionBar(r, state, isWarning) {
+    const caption = state.caption;
+    const isPlaque = state.productId === 'frame-1';
+    let stripRatio = 0.14;
+    if (isPlaque) {
+      const dim = getPlaquePhotoDimensionsMm(state.orientation, undefined, true);
+      stripRatio = dim.captionHeightMm / Math.max(1, dim.heightMm);
+    } else {
+      const photoH = getEffectiveCylinderPhotoHeightMm(undefined, true);
+      stripRatio = 16 / Math.max(1, photoH);
+    }
+
+    const barH = clamp(Math.round(r.h * stripRatio) + 8, 32, 40);
+    const bx = r.x;
+    const by = r.y + r.h;
+    const bw = Math.max(16, r.w);
+    const isDark = caption?.style === 'dark-band';
+    const text = getCaptionDisplayText(caption);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(bx - 1, by, bw + 2, barH + 2);
+    ctx.clip();
+
+    // Strip preview attached strictly beneath the active photo crop edge
+    ctx.fillStyle = isDark ? '#24211D' : '#FBF4E5';
+    ctx.fillRect(bx, by, bw, barH);
+
+    // Subtle amber accent rails so the reserved caption zone reads cleanly off the photo scrim
+    ctx.strokeStyle = isWarning ? CORAL_HEX : AMBER_HEX;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(bx + 0.75, by);
+    ctx.lineTo(bx + 0.75, by + barH - 0.75);
+    ctx.lineTo(bx + bw - 0.75, by + barH - 0.75);
+    ctx.lineTo(bx + bw - 0.75, by);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const labelText = 'RESERVED FOR CAPTION';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 7.5px Inter, system-ui, sans-serif';
+    ctx.fillStyle = isDark ? 'rgba(232, 209, 166, 0.85)' : 'rgba(146, 92, 24, 0.85)';
+    ctx.fillText(labelText, bx + bw / 2, by + 8.5, Math.max(10, bw - 10));
+
+    if (text.length > 0) {
+      const fontSpec = getCaptionFontById(caption.fontId);
+      const fitted = fitCaptionFontSize(ctx, text, bw, barH - 12, fontSpec);
+      const maxPreviewPx = Math.round(15 * (Number(fontSpec.scaleFactor) || 1));
+      const previewSize = Math.min(fitted.fontSize, maxPreviewPx);
+      ctx.font = buildCaptionCanvasFont(fontSpec, previewSize);
+      applyCanvasLetterSpacing(ctx, previewSize, fontSpec.letterSpacingEm);
+      ctx.fillStyle = isDark ? '#FAF0D9' : '#211C17';
+      const yOff = Number(fontSpec.yOffsetRatio) || 0;
+      ctx.fillText(text, bx + bw / 2, by + 13 + (barH - 13) * (0.5 + yOff), Math.max(10, bw - 14));
+      if ('letterSpacing' in ctx) {
+        ctx.letterSpacing = '0px';
+      }
+    } else {
+      ctx.font = 'italic 500 10px Inter, system-ui, sans-serif';
+      ctx.fillStyle = isDark ? 'rgba(218, 206, 186, 0.72)' : 'rgba(116, 102, 84, 0.78)';
+      ctx.fillText('Your glowing caption appears here', bx + bw / 2, by + 13 + (barH - 13) * 0.5, Math.max(10, bw - 14));
+    }
+
+    ctx.restore();
+  }
+
   function draw() {
     if (!ctx) return;
     const { state, slotIdx, isWarning } = getContextData();
     const slot = state?.slots?.[slotIdx];
     if (!slot) return;
 
-    computeLayout(slot);
+    const captionReserved = isCaptionReserved(state.caption);
+    computeLayout(slot, captionReserved);
     const { cssW, cssH, dpr, imgX, imgY, imgW, imgH } = layout;
 
     ctx.save();
@@ -338,6 +431,10 @@ export function mountCropper2D(canvas, options) {
     ctx.restore();
 
     // Outer subtle drop halo so crop border pops on both bright skies & dark forests
+    if (captionReserved) {
+      drawReservedCaptionBar(r, state, isWarning);
+    }
+
     ctx.strokeStyle = isWarning ? 'rgba(217, 79, 79, 0.35)' : 'rgba(0, 0, 0, 0.38)';
     ctx.lineWidth = isWarning ? 5 : 4;
     ctx.strokeRect(r.x, r.y, r.w, r.h);
@@ -464,6 +561,7 @@ export function mountCropper2D(canvas, options) {
     const nw = Math.max(1, Number(slot.naturalWidth) || 1200);
     const nh = Math.max(1, Number(slot.naturalHeight) || 1500);
 
+    const captionReserved = isCaptionReserved(state.caption);
     let nextCrop;
     if (interaction.mode === 'move') {
       nextCrop = sanitizeNormalizedCrop({
@@ -473,10 +571,16 @@ export function mountCropper2D(canvas, options) {
         h: sc.h,
       });
     } else if (state.productId === 'frame-1') {
-      const aspect = getPlaqueAspectRatio(state.orientation);
+      const aspect = getPlaqueAspectRatio(state.orientation, undefined, captionReserved);
       nextCrop = solveLockedCornerResize(interaction.mode, sc, dxNorm, dyNorm, nw, nh, aspect);
     } else {
-      const bounds = getSlotWrapBounds(state.productId, interaction.slotIdx, state.slots);
+      const bounds = getSlotWrapBounds(
+        state.productId,
+        interaction.slotIdx,
+        state.slots,
+        undefined,
+        captionReserved
+      );
       nextCrop = solveUnlockedResize(
         interaction.mode,
         sc,
@@ -485,7 +589,8 @@ export function mountCropper2D(canvas, options) {
         nw,
         nh,
         bounds.minDeg,
-        bounds.maxDeg
+        bounds.maxDeg,
+        captionReserved
       );
     }
 
