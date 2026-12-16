@@ -14,6 +14,11 @@ import {
   rebuildOpticalLut,
   resolveEffectiveCylinderConfig,
 } from './litTextureEngine.js';
+import {
+  buildGroundedFlatFrameAssembly,
+  getCachedFlatFrameTemplate,
+  loadFlatFrameModel,
+} from './flatFrameModelLoader.js';
 
 const DEG2RAD = Math.PI / 180;
 const MM_TO_UNIT = 0.01; // 100 mm = 1.0 world unit
@@ -315,11 +320,15 @@ function createLoftedRingGeometry(ringBack, zBack, ringFront, zFront, { flipNorm
   return geo;
 }
 
-/** Dispose ONLY mesh geometries inside `group` (shared materials remain alive across rebuilds). */
+/** Dispose ONLY non-cached mesh geometries inside `group` (shared materials & cached GLTF buffers stay alive). */
 function disposeGroupGeometries(group) {
   const seen = new Set();
   group.traverse((child) => {
-    if (child.geometry && !seen.has(child.geometry)) {
+    if (
+      child.geometry &&
+      !seen.has(child.geometry) &&
+      !child.geometry.userData?.sharedCachedGeometry
+    ) {
       seen.add(child.geometry);
       child.geometry.dispose();
     }
@@ -1123,6 +1132,20 @@ export function createStage3D(hostEl, options = {}) {
     metalness: 0.08,
   });
 
+  // Opaque dark baffle behind the lithophane prevents any stray rear light leak through the back panel
+  const plaqueLightBaffleMat = new THREE.MeshBasicMaterial({
+    color: 0x0b0c0f,
+    toneMapped: false,
+  });
+
+  // Shared subtle contact shadow disc seated directly under the attached easel foot
+  const plaqueFootShadowMat = new THREE.MeshBasicMaterial({
+    map: shadowTex,
+    transparent: true,
+    depthWrite: false,
+    opacity: 0.58,
+  });
+
   function rebuildPlaqueTexture() {
     plaqueTexture.dispose();
     plaqueTexture = new THREE.CanvasTexture(texEngine.plaqueCanvas);
@@ -1135,21 +1158,26 @@ export function createStage3D(hostEl, options = {}) {
   }
 
   // ---------------------------------------------------------------------------
-  // Dark Matte Self-Standing Lightbox Frame Group (`frameGroup` — ZERO protruding feet)
+  // Dark Matte Lightbox Frame Group (`frameGroup` — CAD GLTF with attached foot + procedural fallback)
   // ---------------------------------------------------------------------------
   const frameGroup = new THREE.Group();
   frameGroup.visible = false;
   scene.add(frameGroup);
   let builtPlaqueOrientation = null;
   let builtPlaqueDimKey = null;
+  let plaqueModelSource = null; // 'gltf' | 'procedural' | null
+  let plaqueFrameMetrics = null;
+  let plaqueLoadToken = 0;
   let plaqueFloorY = -0.81;
   let plaqueOuterWidthUnit = 1.3;
   let plaqueOuterDepthUnit = 0.3;
 
-  function buildLightboxFrameMesh(orientation, liveCfg = activeStageConfig) {
+  function buildProceduralLightboxFrameMesh(orientation, liveCfg = activeStageConfig) {
     disposeGroupGeometries(frameGroup);
     builtPlaqueOrientation = orientation;
     builtPlaqueDimKey = getPlaqueDimKey(liveCfg, orientation);
+    plaqueModelSource = 'procedural';
+    plaqueFrameMetrics = null;
 
     const frm = liveCfg.flatFrame;
     const pDim = liveCfg.dimensions.plaque;
@@ -1293,6 +1321,70 @@ export function createStage3D(hostEl, options = {}) {
     const plaquePlug = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.036, 0.026), rearCordMat);
     plaquePlug.position.set(0, -outerH / 2 + 0.08, backZ - 0.013);
     assembly.add(plaquePlug);
+  }
+
+  function mountGroundedGltfFrame(orientation, template, liveCfg = activeStageConfig) {
+    disposeGroupGeometries(frameGroup);
+    builtPlaqueOrientation = orientation;
+    builtPlaqueDimKey = getPlaqueDimKey(liveCfg, orientation);
+
+    const { group: assembly, metrics } = buildGroundedFlatFrameAssembly({
+      orientation,
+      template,
+      liveCfg,
+      materials: {
+        frameOuterMat,
+        rearPanelMat,
+        plaqueFaceMat,
+        lightBaffleMat: plaqueLightBaffleMat,
+        footShadowMat: plaqueFootShadowMat,
+      },
+      mmToUnit: MM_TO_UNIT,
+    });
+
+    // Center vertically around y ≈ 0.02 while keeping the foot sole grounded cleanly on tabletop
+    plaqueFloorY = 0.02 - metrics.height * 0.5;
+    plaqueOuterWidthUnit = metrics.width;
+    plaqueOuterDepthUnit = metrics.depth;
+    plaqueModelSource = 'gltf';
+    plaqueFrameMetrics = metrics;
+
+    // Seat 0.55 mm above tableSurface so the foot sole rests cleanly atop the contact shadow plane
+    assembly.position.y = plaqueFloorY + 0.0055;
+    frameGroup.add(assembly);
+  }
+
+  function buildLightboxFrameMesh(orientation, liveCfg = activeStageConfig) {
+    const normOrientation = orientation === 'landscape' ? 'landscape' : 'portrait';
+    const otherOrientation = normOrientation === 'landscape' ? 'portrait' : 'landscape';
+    const cached = getCachedFlatFrameTemplate(normOrientation);
+
+    if (cached) {
+      plaqueLoadToken += 1;
+      mountGroundedGltfFrame(normOrientation, cached, liveCfg);
+      // Warm the opposite orientation in the background so orientation toggles are instant
+      if (!getCachedFlatFrameTemplate(otherOrientation)) {
+        loadFlatFrameModel(otherOrientation);
+      }
+      return;
+    }
+
+    // Immediate procedural fallback so the 3D viewport is never blank while the GLTF loads
+    buildProceduralLightboxFrameMesh(normOrientation, liveCfg);
+
+    const token = ++plaqueLoadToken;
+    loadFlatFrameModel(normOrientation).then((template) => {
+      if (disposed || !template || token !== plaqueLoadToken) return;
+      if (builtPlaqueOrientation !== normOrientation) return;
+      mountGroundedGltfFrame(normOrientation, template, activeStageConfig);
+      if (currentProductId === 'frame-1') {
+        syncTablePosition('frame-1', normOrientation, activeStageConfig);
+      }
+      // Pre-warm the second orientation once the active one is mounted
+      if (!getCachedFlatFrameTemplate(otherOrientation)) {
+        loadFlatFrameModel(otherOrientation);
+      }
+    });
   }
 
   function syncLightingAndMaterials(liveCfg) {
@@ -1638,21 +1730,40 @@ export function createStage3D(hostEl, options = {}) {
     if (productId === 'frame-1') {
       tableGroup.position.y = plaqueFloorY;
       const widthScale = clamp(plaqueOuterWidthUnit / 1.3, 0.7, 1.8);
-      const depthScale = clamp(plaqueOuterDepthUnit / 0.3, 0.65, 1.8);
       const sx = orientation === 'landscape' ? Math.max(1.24, widthScale * 1.05) : widthScale * 1.05;
-      spillDisc.scale.set(sx, 0.78, 1);
-      spillDisc.material.opacity = 0.42;
-      contactShadow.scale.set(sx * 0.98, 0.44 * depthScale, 1);
-      // Flat cavity PointLight(0xfff1d8, 1.85 * backlightIntensity, 220 mm, 1.5)
-      internalLight.position.set(0, 0.02, -0.085);
-      internalLight.distance = 2.2;
-      internalLight.decay = 1.5;
-      internalLight.intensity = opt.flatCavityLightIntensity;
-      undersideFillLight.intensity = 0;
+      if (plaqueModelSource === 'gltf' && plaqueFrameMetrics) {
+        const footCenterZ = (plaqueFrameMetrics.minZ + plaqueFrameMetrics.maxZ) * 0.5;
+        spillDisc.position.z = 0.22;
+        spillDisc.scale.set(sx * 0.96, 0.72, 1);
+        spillDisc.material.opacity = 0.36;
+        contactShadow.position.z = footCenterZ;
+        contactShadow.scale.set(sx * 0.98, clamp(plaqueOuterDepthUnit * 0.86, 0.56, 1.05), 1);
+        // Gentle front-side 4000K glow catches the recessed bezel without bleeding onto the rear foot
+        internalLight.position.set(0, 0.06, 0.42);
+        internalLight.distance = 1.6;
+        internalLight.decay = 1.8;
+        internalLight.intensity = opt.flatCavityLightIntensity * 0.36;
+        undersideFillLight.intensity = 0.2;
+      } else {
+        const depthScale = clamp(plaqueOuterDepthUnit / 0.3, 0.65, 1.8);
+        spillDisc.position.z = 0;
+        spillDisc.scale.set(sx, 0.78, 1);
+        spillDisc.material.opacity = 0.42;
+        contactShadow.position.z = 0;
+        contactShadow.scale.set(sx * 0.98, 0.44 * depthScale, 1);
+        // Flat cavity PointLight(0xfff1d8, 1.85 * backlightIntensity, 220 mm, 1.5)
+        internalLight.position.set(0, 0.02, -0.085);
+        internalLight.distance = 2.2;
+        internalLight.decay = 1.5;
+        internalLight.intensity = opt.flatCavityLightIntensity;
+        undersideFillLight.intensity = 0;
+      }
     } else {
       tableGroup.position.y = cylFloorY;
+      spillDisc.position.z = 0;
       spillDisc.scale.set(cylBaseScale, cylBaseScale, 1);
       spillDisc.material.opacity = effectiveCfg.cylinder.rearWallMode === 'solid' ? 0.34 : 0.52;
+      contactShadow.position.z = 0;
       contactShadow.scale.set(0.88 * cylBaseScale, 0.88 * cylBaseScale, 1);
       // Cylinder internal PointLight(0xfff1d8, 2.6 * backlightIntensity, 260 mm, 1.4)
       internalLight.position.set(0, 0.1, 0);
@@ -1813,6 +1924,8 @@ export function createStage3D(hostEl, options = {}) {
         rearPanelMat,
         plaqueFaceMat,
         rearCordMat,
+        plaqueLightBaffleMat,
+        plaqueFootShadowMat,
       ]) {
         mat.dispose();
       }
