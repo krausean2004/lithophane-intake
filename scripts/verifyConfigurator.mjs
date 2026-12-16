@@ -75,13 +75,17 @@ import {
   getCylinderPrintableHeightMm,
   getEffectiveCylinderPhotoHeightMm,
   getLamp2GapDegrees,
+  getLamp2MinCenterSeparationDeg,
+  getLamp2RelativeOffsetDeg,
   getPlaqueAspectRatio,
   getPlaquePhotoDimensionsMm,
   getRearWallCameraAngle,
   getSlotWrapBounds,
   getSlotWrapDeg,
   shortestAngularDistanceDeg,
+  stepLamp2AngleByDelta,
   wrapDegToAspect,
+  wrapDeltaDeg,
 } from '../src/engines/cropPhysics.js';
 import { validateContactValue } from '../src/utils/contactValidation.js';
 import {
@@ -2598,6 +2602,94 @@ function testLamp2SideToSideWidestWrapAndCamera() {
   assert.equal(store.getState().slots[1].angleDeg, 90);
 }
 
+function testCustomSpacingCircularDragMath() {
+  mergeStudioDisplayConfig(null);
+  // 1. wrapDeltaDeg wraps strictly into [-180, +180]
+  assert.equal(wrapDeltaDeg(0), 0);
+  assert.equal(wrapDeltaDeg(370), 10);
+  assert.equal(wrapDeltaDeg(-370), -10);
+  assert.equal(wrapDeltaDeg(355), -5);
+  assert.equal(wrapDeltaDeg(-355), 5);
+
+  // Two portrait slots (~108° wrap each) at -58° and +58°
+  const baseSlots = enforceLamp2NonOverlapCrops([
+    { naturalWidth: 1200, naturalHeight: 1500, angleDeg: -58, crop: { x: 0, y: 0, w: 1, h: 1 } },
+    { naturalWidth: 1200, naturalHeight: 1500, angleDeg: 58, crop: { x: 0, y: 0, w: 1, h: 1 } },
+  ]);
+  const minSep = getLamp2MinCenterSeparationDeg(baseSlots[0], baseSlots[1]);
+  assert.ok(minSep > 100 && minSep < 130, `Expected realistic minSep for ~108° photos, got ${minSep}`);
+
+  // 2. Pushing Handle 1 past Handle 2's center (+58°) must clamp at the negative-side stop (NEVER flip across to +174°)
+  const pushedAcross = clampLamp2AngleDeg(0, 68, baseSlots);
+  assert.ok(
+    pushedAcross < 0,
+    `Pushing Handle 1 across Photo 2 center must stay clamped on Handle 1's side (< 0°), got ${pushedAcross}`
+  );
+  assert.ok(
+    getLamp2GapDegrees({ ...baseSlots[0], angleDeg: pushedAcross }, baseSlots[1]).nearGapDeg >= 7.99
+  );
+
+  // 3. Continuous incremental drag of Handle 1 all the way across ±180° (Rear Cord) into the opposite stop,
+  //    then all the way back across ±180° and firmly into the front stop, with zero teleports.
+  let slots = baseSlots.map((s) => ({ ...s }));
+  let rawRel = getLamp2RelativeOffsetDeg(slots[0].angleDeg, slots[1].angleDeg);
+  let prevAngle = slots[0].angleDeg;
+  let crossedRearSeam = false;
+  for (let i = 0; i < 40; i += 1) {
+    // Drag counter-clockwise in -5° increments (from -58° -> -180°/180° -> opposite stop)
+    const res = stepLamp2AngleByDelta(0, rawRel, -5, slots);
+    const jump = Math.abs(wrapDeltaDeg(res.angleDeg - prevAngle));
+    assert.ok(jump <= 5.01, `Unexpected teleport during CCW drag: ${prevAngle}° -> ${res.angleDeg}°`);
+    if (prevAngle < -170 && res.angleDeg > 170) crossedRearSeam = true;
+    prevAngle = res.angleDeg;
+    rawRel = res.rawRelDeg;
+    slots[0] = { ...slots[0], angleDeg: res.angleDeg };
+    const gaps = getLamp2GapDegrees(slots[0], slots[1]);
+    assert.ok(gaps.nearGapDeg >= 7.99 && gaps.farGapDeg >= 7.99, `8° divider violated at ${res.angleDeg}°`);
+  }
+  assert.equal(crossedRearSeam, true, 'Expected Handle 1 to cross ±180° Rear Cord seam smoothly');
+  assert.ok(prevAngle > 150, `Expected Handle 1 stopped firmly at rear-right stop (>150°), got ${prevAngle}`);
+
+  // Now push 60° FURTHER past that stop — must remain parked right at the stop without flipping!
+  const stopAngle = prevAngle;
+  for (let i = 0; i < 12; i += 1) {
+    const res = stepLamp2AngleByDelta(0, rawRel, -5, slots);
+    assert.ok(
+      Math.abs(wrapDeltaDeg(res.angleDeg - stopAngle)) < 0.01,
+      `Handle 1 flipped off stop when pushed: expected ${stopAngle}°, got ${res.angleDeg}°`
+    );
+    rawRel = res.rawRelDeg;
+  }
+
+  // Reverse direction (+5° increments) and sweep smoothly across 0° (Front) into the front stop
+  // First move Photo 2 to 180° (Rear) so Handle 1 can sweep directly across 0° (Front)!
+  slots = [
+    { ...baseSlots[0], angleDeg: -60 },
+    { ...baseSlots[1], angleDeg: 180 },
+  ];
+  rawRel = getLamp2RelativeOffsetDeg(slots[0].angleDeg, slots[1].angleDeg);
+  prevAngle = slots[0].angleDeg;
+  let crossedFrontSeam = false;
+  for (let i = 0; i < 30; i += 1) {
+    const res = stepLamp2AngleByDelta(0, rawRel, 5, slots);
+    const jump = Math.abs(wrapDeltaDeg(res.angleDeg - prevAngle));
+    assert.ok(jump <= 5.01, `Unexpected teleport across 0° Front seam: ${prevAngle}° -> ${res.angleDeg}°`);
+    if (prevAngle < 0 && res.angleDeg >= 0) crossedFrontSeam = true;
+    prevAngle = res.angleDeg;
+    rawRel = res.rawRelDeg;
+    slots[0] = { ...slots[0], angleDeg: res.angleDeg };
+    const gaps = getLamp2GapDegrees(slots[0], slots[1]);
+    assert.ok(gaps.nearGapDeg >= 7.99 && gaps.farGapDeg >= 7.99);
+  }
+  assert.equal(crossedFrontSeam, true, 'Expected Handle 1 to cross 0° Front seam smoothly');
+
+  // 4. Verify customLampDial.js never triggers setActiveSlot / DOM teardown during drag
+  const dialSrc = readFileSync(join(ROOT_DIR, 'src', 'ui', 'customLampDial.js'), 'utf8');
+  assert.equal(dialSrc.includes('onSelectSlot'), false, 'customLampDial.js must not call onSelectSlot (tears down Step 2 DOM)');
+  assert.ok(dialSrc.includes('setPointerCapture'), 'customLampDial.js must capture pointer on drag');
+  assert.ok(dialSrc.includes('stepLamp2AngleByDelta'), 'customLampDial.js must use continuous circular delta stepping');
+}
+
 async function main() {
   testStudioConfigAndBrand();
   await testLiveDisplayConfigHydration();
@@ -2608,6 +2700,7 @@ async function main() {
   testMandatoryLamp2StageFlowAndRevisions();
   testContactValidationAndChannelReset();
   testLamp2SideToSideWidestWrapAndCamera();
+  testCustomSpacingCircularDragMath();
   testDeepLinkParsingAndSellerUrls();
   await testSubmissionServiceAndFirestoreRulesContract();
   await testFramingParitySpec();

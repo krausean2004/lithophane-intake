@@ -780,6 +780,7 @@ export function createIntakeStore(searchString) {
       if (state.productId !== 'lamp-2') return;
       const nextMode = mode === 'opposite' ? 'opposite' : mode === 'custom' ? 'custom' : 'front';
       if (nextMode === 'custom') {
+        if (state.cyl2Mode === 'custom') return;
         state = { ...state, cyl2Mode: 'custom' };
         emit('placement', { mode: 'custom', swingCamera: false });
         return;
@@ -803,7 +804,7 @@ export function createIntakeStore(searchString) {
       emit('placement', { mode: nextMode, swingCamera: true });
     },
 
-    setSlotAngle(slotIdx, candidateDeg) {
+    setSlotAngle(slotIdx, candidateDeg, options = {}) {
       if (state.productId !== 'lamp-2') return;
       const idx = slotIdx === 1 ? 1 : 0;
       const clampedDeg = clampLamp2AngleDeg(
@@ -819,7 +820,11 @@ export function createIntakeStore(searchString) {
         cyl2Mode: 'custom',
         slots: nextSlots,
       };
-      emit('angle', { slotIdx: idx, angleDeg: clampedDeg });
+      emit('angle', {
+        slotIdx: idx,
+        angleDeg: clampedDeg,
+        isDragging: Boolean(options?.isDragging),
+      });
     },
 
     /** Explicit buyer choice for the unprinted cylinder lamp back wall (`"diffused"` or `"solid"`). */

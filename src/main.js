@@ -124,11 +124,6 @@ const stepPhotoCtrl = createStepPhotoController(step2Root, {
   onResetCrop: (slotIdx) => intakeStore.resetSlotCrop(slotIdx),
   onSetOrientation: (ori) => intakeStore.setOrientation(ori, true),
   onSelectSlot: (slotIdx) => intakeStore.setActiveSlot(slotIdx, { swingCamera: true }),
-  onDialFocusSlot: (slotIdx) => {
-    if (intakeStore.getState().activeSlot !== slotIdx) {
-      intakeStore.setActiveSlot(slotIdx, { swingCamera: false });
-    }
-  },
   onProceedToPhoto2: () => intakeStore.proceedToPhoto2Prompt(),
   onSwitchToLamp1: () => intakeStore.setProduct('lamp-1', { openStep: 2 }),
   onSetCyl2Mode: (mode) => intakeStore.setCyl2Mode(mode),
@@ -140,7 +135,7 @@ const stepPhotoCtrl = createStepPhotoController(step2Root, {
     if (s.activeStep === 2) stepPhotoCtrl.updateLiveMetrics(s);
   },
   onCropChange: (slotIdx, crop) => intakeStore.setSlotCrop(slotIdx, crop),
-  onSlotAngleChange: (slotIdx, deg) => intakeStore.setSlotAngle(slotIdx, deg),
+  onSlotAngleChange: (slotIdx, deg, meta) => intakeStore.setSlotAngle(slotIdx, deg, meta),
   onContinue: () => intakeStore.setActiveStep(3),
 });
 
@@ -308,6 +303,23 @@ fileInput?.addEventListener('change', async () => {
 });
 
 // Fine-grained reactive updates keeping 60fps dragging free of DOM teardown
+let pendingAngleRaf = 0;
+let pendingAngleState = null;
+let pendingAngleDeg = null;
+
+function flushAngle3DSync() {
+  pendingAngleRaf = 0;
+  if (!pendingAngleState) return;
+  const st = pendingAngleState;
+  const deg = pendingAngleDeg;
+  pendingAngleState = null;
+  pendingAngleDeg = null;
+  stage3D.updateFromState(st);
+  if (Number.isFinite(deg)) {
+    stage3D.swingCameraTo(deg);
+  }
+}
+
 intakeStore.subscribe((state, changeType, detail) => {
   if (changeType === 'orbit') {
     updateStageOverlay(state);
@@ -327,9 +339,20 @@ intakeStore.subscribe((state, changeType, detail) => {
   }
 
   if (changeType === 'angle') {
-    stage3D.updateFromState(state);
-    stage3D.swingCameraTo(detail.angleDeg);
-    stepPhotoCtrl.updateLiveMetrics(state);
+    stepPhotoCtrl.updateAngleUI(state);
+    pendingAngleState = state;
+    pendingAngleDeg = detail?.angleDeg;
+    if (detail?.isDragging) {
+      if (!pendingAngleRaf) {
+        pendingAngleRaf = requestAnimationFrame(flushAngle3DSync);
+      }
+    } else {
+      if (pendingAngleRaf) {
+        cancelAnimationFrame(pendingAngleRaf);
+        pendingAngleRaf = 0;
+      }
+      flushAngle3DSync();
+    }
     return;
   }
 

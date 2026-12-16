@@ -27,6 +27,13 @@ export function normalizeAngleDeg(deg) {
   return Object.is(a, -0) ? 0 : a;
 }
 
+/** Wrap any signed angular delta (degrees) strictly into [-180, +180]. */
+export function wrapDeltaDeg(deltaDeg) {
+  let d = Number(deltaDeg) || 0;
+  d = ((((d + 180) % 360) + 360) % 360) - 180;
+  return Object.is(d, -0) ? 0 : d;
+}
+
 /** Shortest unsigned angular separation between two angles on a circle, in [0, 180]. */
 export function shortestAngularDistanceDeg(aDeg, bDeg) {
   const diff = Math.abs(normalizeAngleDeg(aDeg - bDeg));
@@ -376,8 +383,91 @@ export function getLamp2GapDegrees(
 }
 
 /**
+ * Compute the minimum center-to-center angular separation (in degrees) required between
+ * the two `lamp-2` slots so their wrap half-widths plus the `8°` glowing divider never overlap.
+ */
+export function getLamp2MinCenterSeparationDeg(
+  slotA,
+  slotB,
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
+  const { dividerGapDeg } = config.wrapLimits.lamp2;
+  const halfWrapA = getSlotWrapDeg(slotA, config, captionActive) / 2;
+  const halfWrapB = getSlotWrapDeg(slotB, config, captionActive) / 2;
+  return Math.min(180, halfWrapA + halfWrapB + dividerGapDeg + WRAP_EPSILON_DEG);
+}
+
+/**
+ * Convert `angleDeg` into a continuous positive circular offset relative to `otherAngleDeg`
+ * in `[0, 360)`. In this coordinate space, the valid non-overlapping arc is always the single
+ * connected interval `[minSep, 360 - minSep]` with zero seams at 0° (Front) or ±180° (Rear).
+ */
+export function getLamp2RelativeOffsetDeg(angleDeg, otherAngleDeg) {
+  const rel = (((Number(angleDeg) || 0) - (Number(otherAngleDeg) || 0)) % 360 + 360) % 360;
+  return Object.is(rel, -0) ? 0 : rel;
+}
+
+/**
+ * Advance a `lamp-2` slot continuously around the 360° circle by an incremental `deltaDeg`
+ * (wrapped strictly into `[-180, +180]`), clamping smoothly at both 8° glowing divider stops
+ * in circular arc space without ever flipping or teleporting across the other photo.
+ *
+ * @param {0 | 1} slotIdx
+ * @param {number} currentRawRelDeg Current continuous relative angle from `otherAngleDeg`
+ * @param {number} deltaDeg Incremental pointer/keyboard delta in degrees
+ * @param {Array<object>} slots
+ * @param {object} [config]
+ * @param {boolean} [captionActive=false]
+ * @returns {{ angleDeg: number, rawRelDeg: number, clampedRelDeg: number, minSep: number, hitStop: boolean }}
+ */
+export function stepLamp2AngleByDelta(
+  slotIdx,
+  currentRawRelDeg,
+  deltaDeg,
+  slots,
+  config = getStudioDisplayConfig(),
+  captionActive = false
+) {
+  const otherIdx = slotIdx === 0 ? 1 : 0;
+  const slotA = slots?.[slotIdx];
+  const slotB = slots?.[otherIdx];
+  const wrappedDelta = wrapDeltaDeg(deltaDeg);
+  if (!slotA || !slotB) {
+    const nextAngle = normalizeAngleDeg((Number(slotA?.angleDeg) || 0) + wrappedDelta);
+    return {
+      angleDeg: nextAngle,
+      rawRelDeg: Number(currentRawRelDeg) || 0,
+      clampedRelDeg: Number(currentRawRelDeg) || 0,
+      minSep: 0,
+      hitStop: false,
+    };
+  }
+
+  const otherAngle = normalizeAngleDeg(slotB.angleDeg);
+  const minSep = getLamp2MinCenterSeparationDeg(slotA, slotB, config, captionActive);
+  const lowerStop = minSep;
+  const upperStop = Math.max(minSep, 360 - minSep);
+
+  const seedRel = Number.isFinite(Number(currentRawRelDeg))
+    ? Number(currentRawRelDeg)
+    : clamp(getLamp2RelativeOffsetDeg(slotA.angleDeg, otherAngle), lowerStop, upperStop);
+  const nextRawRel = seedRel + wrappedDelta;
+  const clampedRel = clamp(nextRawRel, lowerStop, upperStop);
+  const hitStop = Math.abs(clampedRel - nextRawRel) > 1e-6;
+
+  return {
+    angleDeg: normalizeAngleDeg(otherAngle + clampedRel),
+    rawRelDeg: nextRawRel,
+    clampedRelDeg: clampedRel,
+    minSep,
+    hitStop,
+  };
+}
+
+/**
  * Clamp a custom rotation angle for `slotIdx` on `lamp-2` so both photo arcs always
- * maintain at least the configured `8°` glowing divider gap.
+ * maintain at least the configured `8°` glowing divider gap without flipping across the other photo.
  */
 export function clampLamp2AngleDeg(
   slotIdx,
@@ -392,20 +482,21 @@ export function clampLamp2AngleDeg(
   const candidate = normalizeAngleDeg(candidateDeg);
   if (!slotA || !slotB) return candidate;
 
-  const { dividerGapDeg } = config.wrapLimits.lamp2;
-  const wrapA = getSlotWrapDeg(slotA, config, captionActive);
-  const wrapB = getSlotWrapDeg(slotB, config, captionActive);
-  const minSep = Math.min(180, (wrapA + wrapB) / 2 + dividerGapDeg + WRAP_EPSILON_DEG);
-
+  const minSep = getLamp2MinCenterSeparationDeg(slotA, slotB, config, captionActive);
   const otherAngle = normalizeAngleDeg(slotB.angleDeg);
   const signedDelta = normalizeAngleDeg(candidate - otherAngle);
-  if (Math.abs(signedDelta) >= minSep) {
+  if (Math.abs(signedDelta) >= minSep - 1e-6) {
     return candidate;
   }
 
-  // Keep slot on the same side of the other photo if delta is near 0
+  // Stay on the slot's existing side of the other photo so pushing into the gap never teleports across it
   const prevDelta = normalizeAngleDeg(slotA.angleDeg - otherAngle);
-  const sign = signedDelta === 0 ? (prevDelta < 0 ? -1 : 1) : signedDelta < 0 ? -1 : 1;
+  let sign;
+  if (Math.abs(prevDelta) > 1e-6 && Math.abs(prevDelta) < 179.5) {
+    sign = prevDelta < 0 ? -1 : 1;
+  } else {
+    sign = signedDelta < 0 ? -1 : 1;
+  }
   return normalizeAngleDeg(otherAngle + sign * minSep);
 }
 

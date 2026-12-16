@@ -1,11 +1,21 @@
 import { isCaptionReserved } from '../engines/captionRenderer.js';
-import { getLamp2GapDegrees, getSlotWrapDeg, normalizeAngleDeg } from '../engines/cropPhysics.js';
+import {
+  clamp,
+  getLamp2GapDegrees,
+  getLamp2MinCenterSeparationDeg,
+  getLamp2RelativeOffsetDeg,
+  getSlotWrapDeg,
+  normalizeAngleDeg,
+  stepLamp2AngleByDelta,
+  wrapDeltaDeg,
+} from '../engines/cropPhysics.js';
 
 const SIZE = 224;
 const CX = SIZE / 2;
 const CY = SIZE / 2 + 4;
 const RING_R = 64;
 const KNOB_R = 14;
+const CENTER_DEADZONE_PX = 8;
 
 /**
  * Convert lamp `angleDeg` to top-down SVG coordinates:
@@ -20,12 +30,6 @@ function lampDegToPoint(deg, r = RING_R) {
     x: CX + r * Math.sin(rad),
     y: CY + r * Math.cos(rad),
   };
-}
-
-function pointToLampDeg(x, y) {
-  const dx = x - CX;
-  const dy = y - CY;
-  return normalizeAngleDeg((Math.atan2(dx, dy) * 180) / Math.PI);
 }
 
 /** Build an SVG circular arc centered at `centerDeg` spanning `spanDeg`. */
@@ -56,18 +60,17 @@ function describeAnglePosition(deg) {
 
 /**
  * Mount the interactive 360° SVG Custom Spacing dial for `lamp-2` Stage D.
- * Supports smooth 60fps dragging of Photo 1 & Photo 2 knobs with live wrap arcs
- * and automatic 8° divider gap non-overlap protection.
+ * Supports rock-solid in-place dragging (zero DOM teardown) of Photo 1 & Photo 2 knobs
+ * with continuous circular delta tracking across 0°/±180° seams and smooth 8° divider stops.
  *
  * @param {HTMLElement} container
  * @param {{
  *   getState: () => object,
- *   onAngleChange: (slotIdx: 0 | 1, candidateDeg: number) => void,
- *   onSelectSlot: (slotIdx: 0 | 1) => void,
+ *   onAngleChange: (slotIdx: 0 | 1, angleDeg: number, meta?: { isDragging: boolean }) => void,
  * }} options
  */
 export function mountCustomLampDial(container, options) {
-  const { getState, onAngleChange, onSelectSlot } = options;
+  const { getState, onAngleChange } = options;
 
   container.innerHTML = `
     <div class="custom-dial-card">
@@ -94,17 +97,17 @@ export function mountCustomLampDial(container, options) {
 
           <!-- Center subtle label -->
           <text x="${CX}" y="${CY - 5}" text-anchor="middle" class="dial-center-title">Top View</text>
-          <text x="${CX}" y="${CY + 12}" text-anchor="middle" class="dial-center-sub" data-dial-gap>8° gap</text>
+          <text x="${CX}" y="${CY + 12}" text-anchor="middle" class="dial-center-sub" data-dial-gap>8° min gap</text>
 
           <!-- Draggable handle knob for Photo 1 -->
-          <g class="dial-knob dial-knob-0" data-dial-knob="0" role="slider" tabindex="0" aria-label="Photo 1 position around lamp">
+          <g class="dial-knob dial-knob-0" data-dial-knob="0" role="slider" tabindex="0" aria-valuemin="-180" aria-valuemax="180" aria-label="Photo 1 position around lamp">
             <circle cx="0" cy="0" r="${KNOB_R + 7}" fill="transparent"/>
             <circle cx="0" cy="0" r="${KNOB_R}" fill="#D97706" stroke="#FFFFFF" stroke-width="2.5"/>
             <text x="0" y="4.5" text-anchor="middle" class="dial-knob-num">1</text>
           </g>
 
           <!-- Draggable handle knob for Photo 2 -->
-          <g class="dial-knob dial-knob-1" data-dial-knob="1" role="slider" tabindex="0" aria-label="Photo 2 position around lamp">
+          <g class="dial-knob dial-knob-1" data-dial-knob="1" role="slider" tabindex="0" aria-valuemin="-180" aria-valuemax="180" aria-label="Photo 2 position around lamp">
             <circle cx="0" cy="0" r="${KNOB_R + 7}" fill="transparent"/>
             <circle cx="0" cy="0" r="${KNOB_R}" fill="#2F7D57" stroke="#FFFFFF" stroke-width="2.5"/>
             <text x="0" y="4.5" text-anchor="middle" class="dial-knob-num">2</text>
@@ -115,11 +118,11 @@ export function mountCustomLampDial(container, options) {
       <div class="custom-dial-legend">
         <div class="dial-legend-row">
           <span class="dial-dot dial-dot-0" aria-hidden="true">1</span>
-          <span data-dial-label="0">Photo 1 · Front-left</span>
+          <span class="dial-legend-label" data-dial-label="0">Photo 1 · Front-left</span>
         </div>
         <div class="dial-legend-row">
           <span class="dial-dot dial-dot-1" aria-hidden="true">2</span>
-          <span data-dial-label="1">Photo 2 · Front-right</span>
+          <span class="dial-legend-label" data-dial-label="1">Photo 2 · Front-right</span>
         </div>
         <p class="dial-helper-text">Drag <strong>1</strong> or <strong>2</strong> around the ring. A glowing divider gap is kept automatically so photos never touch.</p>
       </div>
@@ -136,11 +139,26 @@ export function mountCustomLampDial(container, options) {
   const label1 = container.querySelector('[data-dial-label="1"]');
 
   let activeDragSlot = null;
+  let activePointerId = null;
+  let dragCenter = null;
+  let lastPointerDeg = 0;
+  let dragRawRelDeg = 0;
+  let lastDragAngleDeg = 0;
+  let highlightedSlot = null;
 
-  function update(state = getState()) {
+  function applyVisuals(state, overrideSlotIdx = null, overrideAngleDeg = null) {
     if (!state || state.productId !== 'lamp-2') return;
-    const s0 = state.slots[0];
-    const s1 = state.slots[1];
+    const baseS0 = state.slots[0];
+    const baseS1 = state.slots[1];
+    const s0 =
+      overrideSlotIdx === 0 && Number.isFinite(overrideAngleDeg)
+        ? { ...baseS0, angleDeg: overrideAngleDeg }
+        : baseS0;
+    const s1 =
+      overrideSlotIdx === 1 && Number.isFinite(overrideAngleDeg)
+        ? { ...baseS1, angleDeg: overrideAngleDeg }
+        : baseS1;
+
     const captionActive = isCaptionReserved(state.caption);
     const w0 = getSlotWrapDeg(s0, undefined, captionActive);
     const w1 = getSlotWrapDeg(s1, undefined, captionActive);
@@ -152,8 +170,20 @@ export function mountCustomLampDial(container, options) {
     const p1 = lampDegToPoint(s1.angleDeg, RING_R);
     knob0?.setAttribute('transform', `translate(${p0.x.toFixed(2)}, ${p0.y.toFixed(2)})`);
     knob1?.setAttribute('transform', `translate(${p1.x.toFixed(2)}, ${p1.y.toFixed(2)})`);
-    knob0?.classList.toggle('is-active', state.activeSlot === 0);
-    knob1?.classList.toggle('is-active', state.activeSlot === 1);
+    knob0?.setAttribute('aria-valuenow', String(Math.round(normalizeAngleDeg(s0.angleDeg))));
+    knob1?.setAttribute('aria-valuenow', String(Math.round(normalizeAngleDeg(s1.angleDeg))));
+
+    const activeVisualSlot =
+      activeDragSlot !== null
+        ? activeDragSlot
+        : highlightedSlot !== null
+          ? highlightedSlot
+          : state.activeSlot;
+    knob0?.classList.toggle('is-active', activeVisualSlot === 0);
+    knob1?.classList.toggle('is-active', activeVisualSlot === 1);
+    knob0?.classList.toggle('is-dragging', activeDragSlot === 0);
+    knob1?.classList.toggle('is-dragging', activeDragSlot === 1);
+    svg?.classList.toggle('is-dragging', activeDragSlot !== null);
 
     const { nearGapDeg } = getLamp2GapDegrees(s0, s1, undefined, captionActive);
     const roundedGap = Math.max(8, Math.round(nearGapDeg));
@@ -168,72 +198,171 @@ export function mountCustomLampDial(container, options) {
     }
   }
 
-  function clientToSvgPoint(e) {
-    const rect = svg.getBoundingClientRect();
-    return {
-      x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * SIZE,
-      y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * SIZE,
-    };
+  function update(state = getState()) {
+    applyVisuals(state);
+  }
+
+  function clientPointerToLampDeg(clientX, clientY, center) {
+    const dx = clientX - center.cx;
+    const dy = clientY - center.cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist < CENTER_DEADZONE_PX) return null;
+    return normalizeAngleDeg((Math.atan2(dx, dy) * 180) / Math.PI);
   }
 
   function startDrag(slotIdx, e) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const state = getState();
+    if (!state || state.productId !== 'lamp-2' || !svg) return;
+
     e.preventDefault();
+    e.stopPropagation();
+
+    const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    // Cache the exact ring center in client coordinates once on pointerdown so reflows can never skew drag math
+    dragCenter = {
+      cx: rect.left + (CX / SIZE) * rect.width,
+      cy: rect.top + (CY / SIZE) * rect.height,
+    };
+
+    const otherIdx = slotIdx === 0 ? 1 : 0;
+    const slotA = state.slots[slotIdx];
+    const slotB = state.slots[otherIdx];
+    const captionActive = isCaptionReserved(state.caption);
+    const minSep = getLamp2MinCenterSeparationDeg(slotA, slotB, undefined, captionActive);
+    const lowerStop = minSep;
+    const upperStop = Math.max(minSep, 360 - minSep);
+
     activeDragSlot = slotIdx;
-    svg.setPointerCapture(e.pointerId);
-    onSelectSlot(slotIdx);
-    const pt = clientToSvgPoint(e);
-    onAngleChange(slotIdx, pointToLampDeg(pt.x, pt.y));
-    update();
+    highlightedSlot = slotIdx;
+    activePointerId = e.pointerId;
+    lastDragAngleDeg = normalizeAngleDeg(slotA.angleDeg);
+    dragRawRelDeg = clamp(
+      getLamp2RelativeOffsetDeg(slotA.angleDeg, slotB.angleDeg),
+      lowerStop,
+      upperStop
+    );
+
+    const initialPointerDeg = clientPointerToLampDeg(e.clientX, e.clientY, dragCenter);
+    lastPointerDeg = initialPointerDeg !== null ? initialPointerDeg : lastDragAngleDeg;
+
+    if (typeof svg.setPointerCapture === 'function') {
+      try {
+        svg.setPointerCapture(e.pointerId);
+      } catch {
+        // Synthetic pointer events in automated tests may not have an active pointerId
+      }
+    }
+
+    // Highlight active knob in-place without triggering a Step 2 DOM re-render
+    applyVisuals(state);
   }
 
-  knob0?.addEventListener('pointerdown', (e) => startDrag(0, e));
-  knob1?.addEventListener('pointerdown', (e) => startDrag(1, e));
+  const onKnob0Down = (e) => startDrag(0, e);
+  const onKnob1Down = (e) => startDrag(1, e);
+  knob0?.addEventListener('pointerdown', onKnob0Down);
+  knob1?.addEventListener('pointerdown', onKnob1Down);
 
-  // Keyboard accessibility for nudging photo placement
-  [knob0, knob1].forEach((knob, idx) => {
-    knob?.addEventListener('keydown', (e) => {
+  // Keyboard accessibility for nudging photo placement cleanly in circular arc space
+  const keyHandlers = [knob0, knob1].map((knob, idx) => {
+    const handler = (e) => {
       if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const state = getState();
+      if (!state || state.productId !== 'lamp-2') return;
       e.preventDefault();
-      const cur = getState().slots[idx].angleDeg;
-      const step = e.shiftKey ? 15 : 5;
-      const next = e.key === 'ArrowLeft' ? cur - step : cur + step;
-      onSelectSlot(idx);
-      onAngleChange(idx, next);
-      update();
-    });
+      highlightedSlot = idx;
+      const captionActive = isCaptionReserved(state.caption);
+      const stepDelta = (e.shiftKey ? 15 : 5) * (e.key === 'ArrowLeft' ? -1 : 1);
+      const stepped = stepLamp2AngleByDelta(idx, Number.NaN, stepDelta, state.slots, undefined, captionActive);
+      onAngleChange(idx, stepped.angleDeg, { isDragging: false });
+      applyVisuals(getState());
+    };
+    knob?.addEventListener('keydown', handler);
+    return { knob, handler };
   });
 
   const onMove = (e) => {
-    if (activeDragSlot === null) return;
-    const pt = clientToSvgPoint(e);
-    onAngleChange(activeDragSlot, pointToLampDeg(pt.x, pt.y));
-    update();
+    if (activeDragSlot === null || !dragCenter) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    e.preventDefault();
+
+    const pointerDeg = clientPointerToLampDeg(e.clientX, e.clientY, dragCenter);
+    if (pointerDeg === null) return;
+
+    const deltaDeg = wrapDeltaDeg(pointerDeg - lastPointerDeg);
+    lastPointerDeg = pointerDeg;
+    if (Math.abs(deltaDeg) < 1e-4) return;
+
+    const state = getState();
+    if (!state || state.productId !== 'lamp-2') return;
+    const captionActive = isCaptionReserved(state.caption);
+
+    const stepped = stepLamp2AngleByDelta(
+      activeDragSlot,
+      dragRawRelDeg,
+      deltaDeg,
+      state.slots,
+      undefined,
+      captionActive
+    );
+    dragRawRelDeg = stepped.rawRelDeg;
+
+    const prevCommitted = lastDragAngleDeg;
+    lastDragAngleDeg = stepped.angleDeg;
+
+    // Update SVG arcs, knob transform, and readout text strictly in place
+    applyVisuals(state, activeDragSlot, stepped.angleDeg);
+
+    if (Math.abs(wrapDeltaDeg(stepped.angleDeg - prevCommitted)) > 1e-4) {
+      onAngleChange(activeDragSlot, stepped.angleDeg, { isDragging: true });
+    }
   };
 
-  const onUp = (e) => {
+  const finishDrag = (e) => {
     if (activeDragSlot === null) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    e.preventDefault();
+
+    const finishedSlot = activeDragSlot;
+    const finalAngleDeg = lastDragAngleDeg;
+    const pointerId = activePointerId;
+
     activeDragSlot = null;
-    if (svg.hasPointerCapture(e.pointerId)) {
+    activePointerId = null;
+    dragCenter = null;
+
+    if (svg && pointerId !== null && typeof svg.hasPointerCapture === 'function' && svg.hasPointerCapture(pointerId)) {
       try {
-        svg.releasePointerCapture(e.pointerId);
+        svg.releasePointerCapture(pointerId);
       } catch {
         // ignore
       }
     }
+
+    onAngleChange(finishedSlot, finalAngleDeg, { isDragging: false });
+    applyVisuals(getState());
   };
 
   svg?.addEventListener('pointermove', onMove);
-  svg?.addEventListener('pointerup', onUp);
-  svg?.addEventListener('pointercancel', onUp);
+  svg?.addEventListener('pointerup', finishDrag);
+  svg?.addEventListener('pointercancel', finishDrag);
 
   update();
 
   return {
     update,
+    isDragging() {
+      return activeDragSlot !== null;
+    },
     dispose() {
+      knob0?.removeEventListener('pointerdown', onKnob0Down);
+      knob1?.removeEventListener('pointerdown', onKnob1Down);
+      keyHandlers.forEach(({ knob, handler }) => knob?.removeEventListener('keydown', handler));
       svg?.removeEventListener('pointermove', onMove);
-      svg?.removeEventListener('pointerup', onUp);
-      svg?.removeEventListener('pointercancel', onUp);
+      svg?.removeEventListener('pointerup', finishDrag);
+      svg?.removeEventListener('pointercancel', finishDrag);
     },
   };
 }

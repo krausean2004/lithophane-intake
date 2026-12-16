@@ -427,6 +427,13 @@ export function createStepPhotoController(container, handlers) {
     if (dialHandle) dialHandle.update(state);
   }
 
+  /** Lightweight in-place update during 360° dial drags: updates ONLY SVG arcs and textContent. */
+  function updateAngleUI(state) {
+    latestState = state;
+    updateHorseshoe(state);
+    if (dialHandle) dialHandle.update(state);
+  }
+
   function syncRearWall(state) {
     latestState = state;
     clearSpotlightBanners(container);
@@ -823,8 +830,7 @@ export function createStepPhotoController(container, handlers) {
     if (dialHost) {
       dialHandle = mountCustomLampDial(dialHost, {
         getState: () => latestState,
-        onAngleChange: (slotIdx, deg) => handlers.onSlotAngleChange(slotIdx, deg),
-        onSelectSlot: (slotIdx) => handlers.onDialFocusSlot(slotIdx),
+        onAngleChange: (slotIdx, deg, meta) => handlers.onSlotAngleChange(slotIdx, deg, meta),
       });
     }
 
@@ -836,6 +842,7 @@ export function createStepPhotoController(container, handlers) {
   return {
     render,
     updateLiveMetrics,
+    updateAngleUI,
     syncRearWall,
     syncCaption,
     spotlightTarget,
